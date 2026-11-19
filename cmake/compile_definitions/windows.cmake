@@ -54,12 +54,14 @@ endif()
 
 # Create a separate object library for the RC file with minimal includes
 add_library(sunshine_rc_object OBJECT "${CMAKE_SOURCE_DIR}/src/platform/windows/windows.rc")
+set_property(SOURCE "${CMAKE_SOURCE_DIR}/src/platform/windows/windows.rc" APPEND PROPERTY
+        OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/src/platform/windows/sunshine.manifest")
 
 # Set minimal properties for RC compilation - only what's needed for the resource file
 # Otherwise compilation can fail due to "line too long" errors
 set_target_properties(sunshine_rc_object PROPERTIES
     COMPILE_DEFINITIONS "PROJECT_ICON_PATH=${SUNSHINE_ICON_PATH};PROJECT_NAME=${PROJECT_NAME};PROJECT_VENDOR=${SUNSHINE_PUBLISHER_NAME};PROJECT_VERSION=${PROJECT_VERSION};PROJECT_VERSION_MAJOR=${PROJECT_VERSION_MAJOR};PROJECT_VERSION_MINOR=${PROJECT_VERSION_MINOR};PROJECT_VERSION_PATCH=${PROJECT_VERSION_PATCH};RC_VERSION_BUILD=${RC_VERSION_BUILD};RC_VERSION_REVISION=${RC_VERSION_REVISION}"  # cmake-lint: disable=C0301
-    INCLUDE_DIRECTORIES ""
+    INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/src/platform/windows"
 )
 
 set(PLATFORM_TARGET_FILES
