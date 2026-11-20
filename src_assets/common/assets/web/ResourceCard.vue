@@ -7,7 +7,7 @@
                   <Globe :size="18" class="icon"></Globe>
                   {{ $t('resource_card.lizardbyte_website') }}
                 </a>
-                <a class="btn btn-info" :href="documentationUrl" target="_blank">
+                <a class="btn btn-info" href="https://docs.lizardbyte.dev/projects/sunshine/latest/" target="_blank">
                   <BookOpen :size="18" class="icon"></BookOpen>
                   {{ $t('resource_card.documentation') }}
                 </a>
@@ -53,24 +53,12 @@ import {
 import SimpleIcon from './SimpleIcon.vue'
 
 export default {
-  props: {
-    installedVersionNotStable: {
-      type: Boolean,
-      default: false
-    }
-  },
   components: {
     SimpleIcon,
     AlertCircle,
     BookOpen,
     FileText,
     Globe,
-  },
-  computed: {
-    documentationUrl() {
-      const docsVersion = this.installedVersionNotStable ? 'master' : 'latest'
-      return `https://docs.lizardbyte.dev/projects/sunshine/${docsVersion}/`
-    }
   }
 }
 </script>

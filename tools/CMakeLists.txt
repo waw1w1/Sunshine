@@ -47,3 +47,13 @@ target_link_libraries(sunshinesvc
         wtsapi32
         ${PLATFORM_LIBRARIES})
 target_compile_options(sunshinesvc PRIVATE ${SUNSHINE_COMPILE_OPTIONS})
+
+if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|arm64|aarch64")
+    add_executable(sunshine-mtt-setup mtt_setup.cpp)
+    target_compile_definitions(sunshine-mtt-setup PRIVATE UNICODE _UNICODE)
+    target_compile_options(sunshine-mtt-setup PRIVATE ${SUNSHINE_COMPILE_OPTIONS})
+    target_link_libraries(sunshine-mtt-setup PRIVATE setupapi cfgmgr32 newdev crypt32 wintrust shell32 ole32 uuid advapi32 ktmw32)
+    if(MINGW)
+        target_link_options(sunshine-mtt-setup PRIVATE -municode)
+    endif()
+endif()

@@ -2,6 +2,7 @@
   <Navbar></Navbar>
   <div id="content" class="container">
     <h1 class="my-4">{{ $t('troubleshooting.troubleshooting') }}</h1>
+    <StreamDiagnostics />
     <div class="card my-4" v-if="permissions.length || permissionError">
       <div class="card-body">
         <div class="d-flex align-items-center justify-content-between gap-3 flex-wrap mb-2">
@@ -520,6 +521,7 @@
 
 <script>
     import Navbar from './Navbar.vue'
+    import StreamDiagnostics from './StreamDiagnostics.vue'
     import { apiFetch } from './fetch_utils'
     import {
       AlertCircle,
@@ -551,6 +553,7 @@
     export default {
       components: {
         Navbar,
+        StreamDiagnostics,
         AlertCircle,
         AlertTriangle,
         Check,

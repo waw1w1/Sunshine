@@ -2,6 +2,14 @@
 
 add_compile_definitions(SUNSHINE_PLATFORM="windows")
 
+if(SUNSHINE_JOINT_TEST_PRESERVE_DISPLAYS)
+    set_property(SOURCE
+            "${CMAKE_SOURCE_DIR}/src/super_screen.cpp"
+            "${CMAKE_SOURCE_DIR}/src/platform/windows/mtt_display.cpp"
+            APPEND PROPERTY COMPILE_DEFINITIONS
+            SUNSHINE_JOINT_TEST_PRESERVE_DISPLAYS)
+endif()
+
 enable_language(RC)
 set(CMAKE_RC_COMPILER windres)
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static")
@@ -66,6 +74,8 @@ set_target_properties(sunshine_rc_object PROPERTIES
 
 set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/publish.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/mtt_display.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/super_screen.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/misc.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/misc.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/input.cpp"
@@ -103,6 +113,7 @@ list(PREPEND PLATFORM_LIBRARIES
         minhook::minhook
         ntdll
         setupapi
+        cfgmgr32
         shlwapi
         synchronization.lib
         userenv

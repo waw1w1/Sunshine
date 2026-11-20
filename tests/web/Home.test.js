@@ -32,12 +32,6 @@ async function mountHome(platform, { developmentVersion = true, licensed = true,
     if (url === './api/logs') {
       return { text: async () => '' }
     }
-    if (url === 'https://api.github.com/repos/SunshineStream/Sunshine/releases/latest') {
-      return { json: async () => ({ tag_name: 'v2026.927.1200' }) }
-    }
-    if (url === 'https://api.github.com/repos/SunshineStream/Sunshine/releases') {
-      return { json: async () => [{ tag_name: 'v2026.927.1200', prerelease: true }] }
-    }
     throw new Error(`Unexpected fetch: ${url}`)
   }))
 
@@ -55,7 +49,18 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('development broker home notice', () => {
+describe('home page', () => {
+  it('loads local diagnostics without fetching or showing release announcements', async () => {
+    const wrapper = await mountHome('windows')
+
+    const requestedUrls = fetch.mock.calls.map(([url]) => url)
+    expect(requestedUrls).toContain('./api/logs')
+    expect(requestedUrls.every(url => url.startsWith('./api/'))).toBe(true)
+    expect(wrapper.find('.release-notes').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('index.loading_latest')
+    wrapper.unmount()
+  })
+
   it('links to permission controls when macOS is missing required access', async () => {
     const wrapper = await mountHome('macos', { permissions: [
       { id: 'screen_recording', status: 'denied', required: true, verifiable: true },

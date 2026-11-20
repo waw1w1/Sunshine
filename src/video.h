@@ -5,9 +5,12 @@
 #pragma once
 
 // standard includes
+#include <atomic>
 #include <chrono>
 #include <deque>
+#include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -31,9 +34,22 @@ namespace display_device {
 
 namespace stream {
   struct session_t;
-}
+
+  namespace diagnostics {
+    class session_t;
+  }
+}  // namespace stream
 
 namespace video {
+
+  /**
+   * @brief Refresh selectable capture outputs while keeping the selected index valid during hotplug.
+   * @param names Previously enumerated outputs, replaced with a nonempty selection.
+   * @param index Current selection, or -1 for a fresh selection from the configured output.
+   * @param available Newly enumerated outputs.
+   * @param configured Capture source to use when there is no previous selection.
+   */
+  void update_capture_targets(std::vector<std::string> &names, int &index, std::vector<std::string> available, const std::string &configured);
 
   /**
    * @brief Encoding configuration requested by a remote client.
@@ -217,9 +233,18 @@ namespace video {
   };
 
   /**
+   * @brief Capture timestamp and freshness for one frame pending encoder output.
+   */
+  struct frame_timestamp_t {
+    int64_t pts;  ///< Frame number assigned to the input.
+    std::chrono::steady_clock::time_point timestamp;  ///< Capture timestamp carried with the frame.
+    bool fresh_capture;  ///< Whether the input was freshly captured.
+  };
+
+  /**
    * @brief Capture timestamps of in-flight frames keyed by pts, awaiting their encoded packets.
    */
-  using frame_timestamp_queue_t = std::deque<std::pair<int64_t, std::chrono::steady_clock::time_point>>;
+  using frame_timestamp_queue_t = std::deque<frame_timestamp_t>;
 
   /**
    * @brief Remember a submitted frame's capture timestamp until its encoded packet surfaces.
@@ -230,8 +255,9 @@ namespace video {
    * @param timestamps Queue of outstanding capture timestamps.
    * @param frame_nr Monotonic frame index assigned by the video pipeline, used as the frame pts.
    * @param frame_timestamp Capture timestamp associated with the frame, when known.
+   * @param fresh_capture Whether the input was freshly captured.
    */
-  void remember_frame_timestamp(frame_timestamp_queue_t &timestamps, int64_t frame_nr, const std::optional<std::chrono::steady_clock::time_point> &frame_timestamp);
+  void remember_frame_timestamp(frame_timestamp_queue_t &timestamps, int64_t frame_nr, const std::optional<std::chrono::steady_clock::time_point> &frame_timestamp, bool fresh_capture = true);
 
   /**
    * @brief Match an encoded packet to the capture timestamp of the frame it encodes.
@@ -240,9 +266,10 @@ namespace video {
    * are discarded; a packet is never paired with another frame's timestamp.
    * @param timestamps Queue of outstanding capture timestamps.
    * @param pts Presentation timestamp of the received packet.
+   * @param fresh_capture When supplied, receives whether the matched frame was freshly captured.
    * @return Capture timestamp of the packet's frame, when known.
    */
-  std::optional<std::chrono::steady_clock::time_point> match_frame_timestamp(frame_timestamp_queue_t &timestamps, int64_t pts);
+  std::optional<std::chrono::steady_clock::time_point> match_frame_timestamp(frame_timestamp_queue_t &timestamps, int64_t pts, bool *fresh_capture = nullptr);
 
   /**
    * @brief Pixel formats supported by one encoder backend.
@@ -616,8 +643,10 @@ namespace video {
 
     std::vector<replace_t> *replacements = nullptr;  ///< Optional encoded-byte substitutions applied before packetization.
     stream::session_t *channel_data = nullptr;  ///< Stream session that receives this packet.
+    std::shared_ptr<stream::diagnostics::session_t> diagnostics;  ///< Diagnostic owner retained for queue eviction reporting.
     bool after_ref_frame_invalidation = false;  ///< Whether the frame follows reference-frame invalidation.
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;  ///< Capture timestamp associated with the frame.
+    std::optional<std::chrono::steady_clock::time_point> encoded_at;  ///< Host monotonic time at encoder output.
   };
 
   /**
@@ -735,6 +764,14 @@ namespace video {
   using packet_t = std::unique_ptr<packet_raw_t>;
 
   /**
+   * @brief Queue an encoded packet and attribute overflow evictions to the owners of those packets.
+   * @param packets Encoded packets pending transmission by the shared video sender.
+   * @param packet Encoded packet to queue.
+   * @return Whether the queue accepted the packet.
+   */
+  bool queue_encoded_packet(safe::queue_t<packet_t> &packets, packet_t packet);
+
+  /**
    * @brief Raw HDR metadata fields parsed from the display backend.
    */
   struct hdr_info_raw_t {
@@ -764,6 +801,11 @@ namespace video {
    * @brief Owning pointer to optional HDR metadata for a captured display.
    */
   using hdr_info_t = std::unique_ptr<hdr_info_raw_t>;
+
+  /** @brief GameStream capabilities published after a successful probe, retained during display transitions. */
+  extern std::atomic_uint32_t advertised_codec_modes;
+  /** @brief Publish configured codec modes and measured format capabilities together after probe completion. */
+  void publish_codec_mode_flags();
 
   extern int active_hevc_mode;
   extern int active_av1_mode;

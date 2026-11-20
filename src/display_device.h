@@ -54,6 +54,12 @@ namespace display_device {
   [[nodiscard]] std::string map_output_name(const std::string &output_name);
 
   /**
+   * @brief Pause ordinary display changes while the virtual screen owns the desktop, or resume pending restoration.
+   * @param paused True on entry, false after restoring the snapshot.
+   */
+  void pause_configuration(bool paused);
+
+  /**
    * @brief Ask the platform to wake displays before detection or capture.
    * @param display_name Platform capture selector.
    * @param timeout Maximum time to wait for platform-specific wake detection.

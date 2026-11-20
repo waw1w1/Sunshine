@@ -5,21 +5,28 @@
 #define INITGUID
 
 // standard includes
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <format>
 #include <functional>
+#include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 // platform includes
 #include <Audioclient.h>
 #include <avrt.h>
+#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <newdev.h>
 #include <roapi.h>
 #include <synchapi.h>
 
 // local includes
+#include "audio_restore.h"
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -412,6 +419,8 @@ namespace platf::audio {
     return audio_client;
   }
 
+  constexpr auto default_render_role = eConsole;  ///< Windows role used by default loopback capture.
+
   /**
    * @brief Query the default Windows render endpoint.
    *
@@ -423,7 +432,7 @@ namespace platf::audio {
     HRESULT status;
     status = device_enum->GetDefaultAudioEndpoint(
       eRender,
-      eConsole,
+      default_render_role,
       &device
     );
 
@@ -491,11 +500,11 @@ namespace platf::audio {
      * @param flow Audio endpoint data-flow direction.
      * @param role Audio endpoint role used for default-device lookup.
      * @param pwstrDeviceId Windows endpoint ID for the new default device.
-     * @return S_OK after recording the render-device change notification.
+     * @return S_OK after recording notifications for the render role used by capture.
      */
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR pwstrDeviceId) override {
-      if (flow == eRender) {
-        default_render_device_changed_flag.store(true);
+      if (flow == eRender && role == default_render_role) {
+        default_render_device_changed.store(true);
       }
       return S_OK;
     }
@@ -511,12 +520,13 @@ namespace platf::audio {
     }
 
     /**
-     * @brief Ignore endpoint-removal notifications.
+     * @brief Ask the capture thread to verify its endpoint after a removal.
      *
      * @param pwstrDeviceId Windows endpoint ID for the removed device.
-     * @return S_OK because Sunshine does not act on this notification.
+     * @return S_OK after recording the removal.
      */
     HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR pwstrDeviceId) override {
+      endpoint_state_changed.store(true);
       return S_OK;
     }
 
@@ -531,6 +541,9 @@ namespace platf::audio {
       LPCWSTR pwstrDeviceId,
       DWORD dwNewState
     ) override {
+      if (dwNewState != DEVICE_STATE_ACTIVE) {
+        endpoint_state_changed.store(true);
+      }
       return S_OK;
     }
 
@@ -549,15 +562,24 @@ namespace platf::audio {
     }
 
     /**
-     * @brief Checks if the default rendering device changed and resets the change flag
-     * @return `true` if the device changed since last call
+     * @brief Consume pending notifications for the default render endpoint.
+     * @return Whether the capture thread should check the current default endpoint.
      */
     bool check_default_render_device_changed() {
-      return default_render_device_changed_flag.exchange(false);
+      return default_render_device_changed.exchange(false);
+    }
+
+    /**
+     * @brief Consume removal and deactivation notifications.
+     * @return Whether the capture thread should check its endpoint state.
+     */
+    bool check_endpoint_state_changed() {
+      return endpoint_state_changed.exchange(false);
     }
 
   private:
-    std::atomic_bool default_render_device_changed_flag;
+    std::atomic_bool default_render_device_changed {false};  ///< A default endpoint notification is pending.
+    std::atomic_bool endpoint_state_changed {false};  ///< An endpoint removal or deactivation is pending.
   };
 
   /**
@@ -630,13 +652,11 @@ namespace platf::audio {
         return -1;
       }
 
-      status = device_enum->RegisterEndpointNotificationCallback(&endpt_notification);
-      if (FAILED(status)) {
-        BOOST_LOG(error) << "Couldn't register endpoint notification [0x"sv << util::hex(status).to_string_view() << ']';
-
+      if (!register_endpoint_notifications()) {
         return -1;
       }
 
+      // Subscribe before selecting the endpoint so a change during startup remains pending.
       select_capture_device(std::move(capture_device));
 
       if (!device) {
@@ -715,6 +735,21 @@ namespace platf::audio {
     }
 
     /**
+     * @brief Subscribe before opening the endpoint so changes during startup remain pending.
+     * @return Whether Windows registered the callback.
+     */
+    bool register_endpoint_notifications() {
+      const auto status = device_enum->RegisterEndpointNotificationCallback(&endpt_notification);
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "Couldn't register endpoint notification [0x"sv << util::hex(status).to_string_view() << ']';
+        return false;
+      }
+
+      notification_registered = true;
+      return true;
+    }
+
+    /**
      * @brief Select the endpoint used by this capture stream.
      *
      * @param capture_device Explicit endpoint to capture, or an empty pointer to follow the default endpoint.
@@ -726,10 +761,40 @@ namespace platf::audio {
       } else {
         device = std::move(capture_device);
       }
+
+      if (device) {
+        capture_device_id = get_endpoint_id(*device);
+      }
+    }
+
+    /**
+     * @brief Check a notified default-device change, retaining transient lookup failures for retry.
+     * @tparam Now Callable that returns the current monotonic time.
+     * @param now Clock used to schedule and check the next retry.
+     * @return Whether the current default differs from the capture endpoint.
+     */
+    template<class Now = decltype(&std::chrono::steady_clock::now)>
+    bool check_default_endpoint_change(const Now &now = &std::chrono::steady_clock::now) {
+      if (!follows_default_device || (!endpt_notification.check_default_render_device_changed() && !default_endpoint_retry_at)) {
+        return false;
+      }
+      if (default_endpoint_retry_at && now() < *default_endpoint_retry_at) {
+        return false;
+      }
+
+      if (const auto differs = default_endpoint_differs()) {
+        default_endpoint_retry_at.reset();
+        default_endpoint_retry_delay = initial_endpoint_retry_delay;
+        return *differs;
+      }
+
+      default_endpoint_retry_at = now() + default_endpoint_retry_delay;
+      default_endpoint_retry_delay = std::min(default_endpoint_retry_delay * 2, 1000ms);
+      return false;
     }
 
     ~mic_wasapi_t() override {
-      if (device_enum) {
+      if (notification_registered) {
         device_enum->UnregisterEndpointNotificationCallback(&endpt_notification);
       }
 
@@ -743,6 +808,53 @@ namespace platf::audio {
     }
 
   private:
+    /**
+     * @brief Read the Windows device ID of an audio endpoint.
+     * @param endpoint Endpoint to identify.
+     * @return COM-allocated endpoint ID, or an empty pointer if lookup failed.
+     */
+    static wstring_t get_endpoint_id(IMMDevice &endpoint) {
+      wstring_t id;
+      if (FAILED(endpoint.GetId(&id))) {
+        return nullptr;
+      }
+      return id;
+    }
+
+    /**
+     * @brief Compare the actual default render endpoint to the endpoint opened for capture.
+     * @return Whether the default endpoint is gone or differs, or an empty result if the comparison must be retried.
+     */
+    std::optional<bool> default_endpoint_differs() {
+      // Notifications can be duplicated, arrive during startup, or be superseded.
+      // Resolve the current default on the capture thread, outside the COM callback.
+      device_t current_default;
+      const auto status = device_enum->GetDefaultAudioEndpoint(eRender, default_render_role, &current_default);
+      if (status == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) {
+        return true;
+      }
+      if (FAILED(status) || !current_default) {
+        return std::nullopt;
+      }
+
+      if (!capture_device_id) {
+        capture_device_id = get_endpoint_id(*device);
+      }
+      const auto current_id = get_endpoint_id(*current_default);
+      if (!capture_device_id || !current_id) {
+        return std::nullopt;
+      }
+      return std::wstring_view {capture_device_id.get()} != current_id.get();
+    }
+
+    static constexpr auto initial_endpoint_retry_delay = 50ms;  ///< Initial delay after a failed default endpoint lookup.
+    std::optional<std::chrono::steady_clock::time_point> default_endpoint_retry_at;  ///< Deadline for a pending default endpoint lookup.
+    std::chrono::milliseconds default_endpoint_retry_delay = initial_endpoint_retry_delay;  ///< Delay before the next attempt after a failed lookup.
+
+    /**
+     * @brief Fill the sample buffer from WASAPI packets or report a capture status.
+     * @return Capture status after processing endpoint notifications and audio packets.
+     */
     capture_e _fill_buffer() {
       HRESULT status;
 
@@ -761,31 +873,29 @@ namespace platf::audio {
 
       block_aligned_t block_aligned;
 
-      // Check if the default audio device has changed
-      if (endpt_notification.check_default_render_device_changed()) {
-        // Invoke the audio_control_t's callback if it wants one
-        if (default_endpt_changed_cb) {
-          (*default_endpt_changed_cb)();
-        }
-
-        // Reinitialize to pick up the new default device, unless capture is
-        // pinned to an explicitly requested sink
-        if (follows_default_device) {
+      if (endpt_notification.check_endpoint_state_changed()) {
+        DWORD state {};
+        if (const auto result = device->GetState(&state); result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) || result == AUDCLNT_E_DEVICE_INVALIDATED || (SUCCEEDED(result) && state != DEVICE_STATE_ACTIVE)) {
           return capture_e::reinit;
         }
       }
 
-      status = WaitForSingleObjectEx(audio_event.get(), default_latency_ms, FALSE);
-      switch (status) {
+      if (check_default_endpoint_change()) {
+        return capture_e::reinit;
+      }
+
+      const auto wait_status = WaitForSingleObjectEx(audio_event.get(), default_latency_ms, FALSE);
+      switch (wait_status) {
         case WAIT_OBJECT_0:
-          break;
         case WAIT_TIMEOUT:
-          return capture_e::timeout;
+          // An invalidated client may stop signaling the event. Check WASAPI on timeout too.
+          break;
         default:
-          BOOST_LOG(error) << "Couldn't wait for audio event: [0x"sv << util::hex(status).to_string_view() << ']';
+          BOOST_LOG(error) << "Couldn't wait for audio event: [0x"sv << util::hex(wait_status).to_string_view() << ']';
           return capture_e::capture_error;
       }
 
+      const auto sample_start = sample_buf_pos;
       std::uint32_t packet_size {};
       for (
         status = audio_capture->GetNextPacketSize(&packet_size);
@@ -840,7 +950,7 @@ namespace platf::audio {
         return capture_e::capture_error;
       }
 
-      return capture_e::ok;
+      return wait_status == WAIT_TIMEOUT && sample_buf_pos == sample_start ? capture_e::timeout : capture_e::ok;
     }
 
   public:
@@ -848,11 +958,12 @@ namespace platf::audio {
 
     device_enum_t device_enum;  ///< Device enum.
     device_t device;  ///< WASAPI endpoint device selected for capture.
+    wstring_t capture_device_id;  ///< Windows ID of the endpoint opened for capture.
     audio_client_t audio_client;  ///< WASAPI audio client configured for shared-mode capture.
     audio_capture_t audio_capture;  ///< WASAPI capture client used to read sample packets.
 
     audio_notification_t endpt_notification;  ///< Endpoint notification callback registered with Windows.
-    std::optional<std::function<void()>> default_endpt_changed_cb;  ///< Callback invoked when the default endpoint changes.
+    bool notification_registered = false;  ///< Whether to unregister the notification callback at teardown.
 
     REFERENCE_TIME default_latency_ms;  ///< WASAPI default device period used as capture latency.
 
@@ -1028,15 +1139,6 @@ namespace platf::audio {
         return nullptr;
       }
 
-      // If this is a virtual sink, set a callback that will change the sink back if it's changed
-      auto virtual_sink_info = extract_virtual_sink_info(assigned_sink);
-      if (virtual_sink_info && !config::audio.external_audio) {
-        mic->default_endpt_changed_cb = [this] {
-          BOOST_LOG(info) << "Resetting sink to ["sv << assigned_sink << "] after default changed";
-          set_sink(assigned_sink);
-        };
-      }
-
       return mic;
     }
 
@@ -1126,28 +1228,56 @@ namespace platf::audio {
         return -1;
       }
 
-      int failure {};
-      for (int x = 0; x < (int) ERole_enum_count; ++x) {
-        auto status = policy->SetDefaultEndpoint(device_id->c_str(), (ERole) x);
-        if (status) {
-          // Depending on the format of the string, we could get either of these errors
-          if (status == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) || status == E_INVALIDARG) {
-            BOOST_LOG(warning) << "Audio sink not found: "sv << sink;
-          } else {
-            BOOST_LOG(warning) << "Couldn't set ["sv << sink << "] to role ["sv << x << "]: 0x"sv << util::hex(status).to_string_view();
-          }
-
-          ++failure;
-        }
-      }
-
-      // Remember the assigned sink name, so we have it for later if we need to set it
-      // back after another application changes it
-      if (!failure) {
+      const auto success = routes.assign(*device_id, [this](auto role) {
+        return role_id(role);
+      },
+                                         [this](auto role, const auto &id) {
+                                           return set_role(role, id);
+                                         });
+      if (success) {
         assigned_sink = sink;
       }
+      return success ? 0 : -1;
+    }
 
-      return failure;
+    /** @brief Read the endpoint ID for one default Windows render role. */
+    std::wstring role_id(size_t role) {
+      device_t device;
+      wstring_t id;
+      if (SUCCEEDED(device_enum->GetDefaultAudioEndpoint(eRender, static_cast<ERole>(role), &device)) && SUCCEEDED(device->GetId(&id))) {
+        return id.get();
+      }
+      return {};
+    }
+
+    /** @brief Assign one Windows render role without changing endpoint visibility or volume. */
+    bool set_role(size_t role, const std::wstring &id) {
+      auto status = policy->SetDefaultEndpoint(id.c_str(), static_cast<ERole>(role));
+      if (FAILED(status)) {
+        BOOST_LOG(warning) << "Couldn't set audio role " << role << ": " << util::hex(status).to_string_view();
+      }
+      return SUCCEEDED(status);
+    }
+
+    /** @brief Finish routing before applying the last session's endpoint mute preference. */
+    bool finish(bool mute) {
+      assigned_sink.clear();
+      if (!routes.restore([this](auto role) {
+            return role_id(role);
+          },
+                          [this](auto role, const auto &id) {
+                            return set_role(role, id);
+                          })) {
+        return false;
+      }
+      if (mute && !config::audio.external_audio) {
+        auto device = default_device(device_enum);
+        util::safe_ptr<IAudioEndpointVolume, &Release<IAudioEndpointVolume>> volume;
+        if (!device || FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void **) &volume)) || FAILED(volume->SetMute(TRUE, nullptr))) {
+          BOOST_LOG(warning) << "Couldn't mute the default host playback endpoint";
+        }
+      }
+      return true;
     }
 
     /**
@@ -1273,70 +1403,6 @@ namespace platf::audio {
     }
 
     /**
-     * @brief Resets the default audio device from Steam Streaming Speakers.
-     */
-    void reset_default_device() {
-      if (config::audio.external_audio) {
-        return;
-      }
-
-      auto matched_steam = find_device_id(match_steam_speakers());
-      if (!matched_steam) {
-        return;
-      }
-      auto steam_device_id = matched_steam->second;
-
-      {
-        // Get the current default audio device (if present)
-        auto current_default_dev = default_device(device_enum);
-        if (!current_default_dev) {
-          return;
-        }
-
-        audio::wstring_t current_default_id;
-        current_default_dev->GetId(&current_default_id);
-
-        // If Steam Streaming Speakers are already not default, we're done.
-        if (steam_device_id != current_default_id.get()) {
-          return;
-        }
-      }
-
-      // Disable the Steam Streaming Speakers temporarily to allow the OS to pick a new default.
-      auto hr = policy->SetEndpointVisibility(steam_device_id.c_str(), FALSE);
-      if (FAILED(hr)) {
-        BOOST_LOG(warning) << "Failed to disable Steam audio device: "sv << util::hex(hr).to_string_view();
-        return;
-      }
-
-      // Get the newly selected default audio device
-      auto new_default_dev = default_device(device_enum);
-
-      // Enable the Steam Streaming Speakers again
-      hr = policy->SetEndpointVisibility(steam_device_id.c_str(), TRUE);
-      if (FAILED(hr)) {
-        BOOST_LOG(warning) << "Failed to enable Steam audio device: "sv << util::hex(hr).to_string_view();
-        return;
-      }
-
-      // If there's now no audio device, the Steam Streaming Speakers were the only device available.
-      // There's no other device to set as the default, so just return.
-      if (!new_default_dev) {
-        return;
-      }
-
-      audio::wstring_t new_default_id;
-      new_default_dev->GetId(&new_default_id);
-
-      // Set the new default audio device
-      for (int x = 0; x < (int) ERole_enum_count; ++x) {
-        policy->SetDefaultEndpoint(new_default_id.get(), (ERole) x);
-      }
-
-      BOOST_LOG(info) << "Successfully reset default audio device"sv;
-    }
-
-    /**
      * @brief Installs the Steam Streaming Speakers driver, if present.
      * @return `true` if installation was successful.
      */
@@ -1360,7 +1426,10 @@ namespace platf::audio {
       }
 
       // Get the current default audio device (if present)
-      auto old_default_dev = default_device(device_enum);
+      std::array<std::wstring, ERole_enum_count> previous;
+      for (size_t role = 0; role < previous.size(); ++role) {
+        previous[role] = role_id(role);
+      }
 
       // Install the Steam Streaming Speakers driver
       std::array<WCHAR, MAX_PATH> driver_path = {};
@@ -1374,12 +1443,10 @@ namespace platf::audio {
 
         // If there was a previous default device, restore that original device as the
         // default output device just in case installing the new one changed it.
-        if (old_default_dev) {
-          audio::wstring_t old_default_id;
-          old_default_dev->GetId(&old_default_id);
-
-          for (int x = 0; x < (int) ERole_enum_count; ++x) {
-            policy->SetDefaultEndpoint(old_default_id.get(), (ERole) x);
+        auto steam = find_device_id(match_steam_speakers());
+        for (size_t role = 0; steam && role < previous.size(); ++role) {
+          if (!previous[role].empty() && role_id(role) == steam->second) {
+            set_role(role, previous[role]);
           }
         }
 
@@ -1453,10 +1520,15 @@ namespace platf::audio {
      */
     ~audio_control_t() override = default;
 
+    default_routes_t<ERole_enum_count> routes;  ///< Default roles changed by this controller.
     policy_t policy;  ///< Windows policy configuration interface used to switch default audio devices.
     audio::device_enum_t device_enum;  ///< Device enumerator used to query and watch audio endpoints.
     std::string assigned_sink;  ///< Sink assigned while Sunshine captures host audio, captured directly by the microphone.
   };
+
+  bool finish_capture(platf::audio_control_t &control, bool mute) {
+    return static_cast<audio_control_t &>(control).finish(mute);
+  }
 
 #ifdef SUNSHINE_TESTS
   namespace tests {
@@ -1498,6 +1570,14 @@ namespace platf::audio {
       return control.sink_info();
     }
 
+    /** @brief Exercise Windows exit muting using only fake COM endpoints. */
+    bool finish_test_capture(IMMDeviceEnumerator *enumerator, bool mute) {
+      audio_control_t control;
+      enumerator->AddRef();
+      control.device_enum.reset(enumerator);
+      return finish_capture(control, mute);
+    }
+
     /**
      * @brief Exercise the external-routing sink-change guard without policy interfaces.
      * @param sink Sink a caller attempts to select.
@@ -1505,7 +1585,6 @@ namespace platf::audio {
      */
     int set_external_sink(const std::string &sink) {
       audio_control_t control;
-      control.reset_default_device();
       return control.set_sink(sink);
     }
 
@@ -1566,34 +1645,69 @@ namespace platf::audio {
     }
 
     /**
-     * @brief Exercise the production default-device-change path without live audio hardware.
+     * @brief Check default-device notifications on a fake clock without waiting or opening audio hardware.
+     * @param device_enum Fake enumerator that can notify capture of a default endpoint change.
+     * @param times Elapsed times at which to run the endpoint comparison.
+     * @return Whether the default differs at each check, or an empty vector on setup failure.
+     */
+    std::vector<bool> check_default_endpoint_changes(IMMDeviceEnumerator *device_enum, const std::vector<std::chrono::milliseconds> &times) {
+      mic_wasapi_t mic;
+      device_enum->AddRef();
+      mic.device_enum.reset(device_enum);
+      if (!mic.register_endpoint_notifications()) {
+        return {};
+      }
+      mic.select_capture_device(nullptr);
+      if (!mic.device) {
+        return {};
+      }
+
+      std::vector<bool> changed;
+      for (const auto time : times) {
+        changed.push_back(mic.check_default_endpoint_change([time] {
+          return std::chrono::steady_clock::time_point {} + time;
+        }));
+      }
+      return changed;
+    }
+
+    /**
+     * @brief Exercise endpoint selection and notification processing without live audio hardware.
      *
-     * @param follows_default_device Whether the capture follows the default render endpoint.
-     * @param install_callback Whether to install a default-device-change callback.
-     * @param render_device_changed Whether to signal a render rather than capture endpoint change.
-     * @param callback_count Receives the number of callback invocations.
+     * @param device_enum Fake device enumerator supplying capture and default endpoints.
+     * @param capture_device Fake explicitly selected endpoint, or `nullptr` to follow the default endpoint.
+     * @param audio_capture Fake WASAPI packet source.
+     * @param notify Function that changes device state and sends notifications after endpoint selection.
      * @return Capture result produced after processing the notification.
      */
-    capture_e simulate_default_device_change(bool follows_default_device, bool install_callback, bool render_device_changed, int &callback_count) {
+    capture_e sample_with_endpoint_notifications(IMMDeviceEnumerator *device_enum, IMMDevice *capture_device, IAudioCaptureClient *audio_capture, const std::function<void(IMMNotificationClient &)> &notify) {
       mic_wasapi_t mic;
+      device_enum->AddRef();
+      mic.device_enum.reset(device_enum);
+      audio_capture->AddRef();
+      mic.audio_capture.reset(audio_capture);
+      if (!mic.register_endpoint_notifications()) {
+        return capture_e::capture_error;
+      }
+
+      device_t selected_device;
+      if (capture_device) {
+        capture_device->AddRef();
+        selected_device.reset(capture_device);
+      }
+      mic.select_capture_device(std::move(selected_device));
+      if (!mic.device) {
+        return capture_e::capture_error;
+      }
+
       mic.audio_event.reset(CreateEventA(nullptr, FALSE, FALSE, nullptr));
       mic.default_latency_ms = 0;
       mic.sample_buf = util::buffer_t<float> {1};
       mic.sample_buf_pos = std::begin(mic.sample_buf);
       mic.continuous_audio = false;
-      mic.follows_default_device = follows_default_device;
-
-      if (install_callback) {
-        mic.default_endpt_changed_cb = [&callback_count] {
-          ++callback_count;
-        };
+      if (notify) {
+        notify(mic.endpt_notification);
       }
-
-      mic.endpt_notification.OnDefaultDeviceChanged(
-        render_device_changed ? eRender : eCapture,
-        eConsole,
-        nullptr
-      );
 
       std::vector<float> sample(1);
       return mic.sample(sample);
@@ -1637,15 +1751,6 @@ namespace platf {
     }
 
     // Initialize COM
-    auto co_init = std::make_unique<platf::audio::co_init_t>();
-
-    // If Steam Streaming Speakers are currently the default audio device,
-    // change the default to something else (if another device is available).
-    audio::audio_control_t audio_ctrl;
-    if (audio_ctrl.init() == 0) {
-      audio_ctrl.reset_default_device();
-    }
-
-    return co_init;
+    return std::make_unique<platf::audio::co_init_t>();
   }
 }  // namespace platf

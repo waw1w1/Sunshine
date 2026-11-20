@@ -30,6 +30,9 @@
 #include "platform/common.h"
 #include "process.h"
 #include "stream.h"
+#include "stream_client_feedback.h"
+#include "stream_diagnostics.h"
+#include "super_screen_session.h"
 #include "sync.h"
 #include "system_tray.h"
 #include "thread_safe.h"
@@ -67,7 +70,7 @@ static const std::array<short, 17> packetTypes = {
   0x010e,  // HDR mode
   0x5500,  // Rumble triggers (Sunshine protocol extension)
   0x5501,  // Set motion event (Sunshine protocol extension)
-  0x5502,  // Set RGB LED (Sunshine protocol extension)
+  0x5502,  // Outbound Set RGB LED (inbound 0x5502 is SS_FRAME_FEC_PTYPE)
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
   0x5504,  // Set player indicator LEDs (Sunshine protocol extension)
 };
@@ -499,6 +502,7 @@ namespace stream {
    */
   struct session_t {
     config_t config;  ///< Stream or encoder configuration captured for the worker.
+    std::shared_ptr<diagnostics::session_t> diagnostics;  ///< Rolling host and client feedback measurements for this stream.
 
     safe::mail_t mail;  ///< Mailbox used to distribute packets and lifecycle events.
 
@@ -555,11 +559,14 @@ namespace stream {
 
       net::peer_t peer;  ///< Connected ENet peer for the control channel.
       std::uint32_t seq;  ///< Sequence number for the next encrypted control message.
+      client_fec_feedback_t client_fec_feedback;  ///< Deduplication state for inbound FEC reports.
+      enet_uint32 last_rtt_ack = 0;  ///< ENet ACK timestamp of the last control RTT observation.
 
       platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
+    bool super_screen_launch;  ///< The stream bypassed normal display configuration at launch.
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
@@ -666,6 +673,55 @@ namespace stream {
     };
   }
 
+  std::optional<client_fec_evidence_t> client_fec_feedback_t::accept(std::string_view payload) noexcept {
+    static_assert(sizeof(SS_FRAME_FEC_STATUS) == 21);
+    if (payload.size() != sizeof(SS_FRAME_FEC_STATUS)) {
+      return std::nullopt;
+    }
+
+    SS_FRAME_FEC_STATUS status;
+    std::memcpy(&status, payload.data(), sizeof(status));
+    const auto frame = util::endian::big(status.frameIndex);
+    const auto data = util::endian::big(status.totalDataPackets);
+    const auto parity = util::endian::big(status.totalParityPackets);
+    const auto received_data = util::endian::big(status.receivedDataPackets);
+    const auto received_parity = util::endian::big(status.receivedParityPackets);
+    if (status.multiFecBlockCount > 4 || status.multiFecBlockIndex >= status.multiFecBlockCount || data == 0 || received_data > data || received_parity > parity) {
+      return std::nullopt;
+    }
+
+    if (!newest_frame_) {
+      newest_frame_ = frame;
+    }
+    // Moonlight sends these reports unsequenced. Use serial-number arithmetic so reports can arrive
+    // out of order, even near frame-number wraparound, without counting a recent block twice.
+    const auto ahead = frame - *newest_frame_;
+    if (ahead < (std::uint32_t {1} << 31)) {
+      if (ahead >= recent_blocks_.size()) {
+        recent_blocks_.fill(0);
+      } else {
+        for (std::uint32_t step = 1; step <= ahead; ++step) {
+          recent_blocks_[(*newest_frame_ + step) % recent_blocks_.size()] = 0;
+        }
+      }
+      newest_frame_ = frame;
+    } else if (*newest_frame_ - frame >= recent_blocks_.size()) {
+      return std::nullopt;
+    }
+
+    auto &blocks = recent_blocks_[frame % recent_blocks_.size()];
+    const auto mask = static_cast<std::uint8_t>(1u << status.multiFecBlockIndex);
+    if (blocks & mask) {
+      return std::nullopt;
+    }
+    blocks |= mask;
+
+    return client_fec_evidence_t {
+      static_cast<std::uint16_t>(data - received_data),
+      received_data + received_parity < data,
+    };
+  }
+
   session_t *control_server_t::get_session(const net::peer_t peer, uint32_t connect_data) {
     {
       // Fast path - look up existing session by peer
@@ -705,6 +761,7 @@ namespace stream {
 
       // Once the control stream connection is established, RTSP session state can be torn down
       rtsp_stream::launch_session_clear(session_p->launch_session_id);
+      super_screen::sessions().connect(session_p->launch_session_id);
 
       session_p->control.peer = peer;
 
@@ -1194,6 +1251,16 @@ namespace stream {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
     });
 
+    // The same type is used in the opposite direction for RGB LED feedback.
+    server->map(SS_FRAME_FEC_PTYPE, [](session_t *session, const std::string_view &payload) {
+      if (!session->diagnostics) {
+        return;
+      }
+      if (const auto evidence = session->control.client_fec_feedback.accept(payload)) {
+        session->diagnostics->record_client_fec_block(evidence->missing_data_packets, evidence->insufficient_shards);
+      }
+    });
+
     server->map(packetTypes[IDX_START_A], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_START_A]"sv;
     });
@@ -1221,6 +1288,9 @@ namespace stream {
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
 
+      if (session->diagnostics) {
+        session->diagnostics->record_idr_request();
+      }
       session->video.idr_events->raise(true);
     });
 
@@ -1234,6 +1304,9 @@ namespace stream {
         << "firstFrame [" << firstFrame << ']' << std::endl
         << "lastFrame [" << lastFrame << ']';
 
+      if (session->diagnostics) {
+        session->diagnostics->record_ref_invalidation();
+      }
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
     });
 
@@ -1382,6 +1455,14 @@ namespace stream {
           if (!session->control.peer) {
             has_session_awaiting_peer = true;
           } else {
+            // ENet updates lastReceiveTime when it measures a reliable control packet's ACK.
+            // Sample on a new ACK so idle windows do not inherit the last observation.
+            const auto ack_time = session->control.peer->lastReceiveTime;
+            if (session->diagnostics && ack_time != 0 && ack_time != session->control.last_rtt_ack) {
+              session->control.last_rtt_ack = ack_time;
+              session->diagnostics->record_control_rtt(session->control.peer->roundTripTime);
+            }
+
             auto &feedback_queue = session->control.feedback_queue;
             while (feedback_queue->peek()) {
               auto feedback_msg = feedback_queue->pop();
@@ -1633,6 +1714,7 @@ namespace stream {
     auto ratecontrol_next_frame_start = std::chrono::steady_clock::now();
 
     while (auto packet = packets->pop()) {
+      const auto dequeued = diagnostics::clock::now();
       if (shutdown_event->peek()) {
         break;
       }
@@ -1640,6 +1722,11 @@ namespace stream {
       frame_network_latency_logger.first_point_now();
 
       auto *session = packet->channel_data;
+      auto *packet_diagnostics = packet->diagnostics.get();
+      const auto frame_index = static_cast<std::uint32_t>(packet->frame_index());
+      if (packet_diagnostics) {
+        packet_diagnostics->record_dequeued(frame_index, packet->encoded_at, dequeued);
+      }
       auto lowseq = session->video.lowseq;
 
       std::string_view payload {(char *) packet->data(), packet->data_size()};
@@ -1735,6 +1822,8 @@ namespace stream {
         }
       }
 
+      std::optional<diagnostics::clock::time_point> last_send;
+      bool send_failed = false;
       try {
         // Use around 80% of 1Gbps          1Gbps            percent    ms     packet      byte
         size_t ratecontrol_packets_in_1ms = std::giga::num * 80 / 100 / 1000 / blocksize / 8;
@@ -1884,8 +1973,11 @@ namespace stream {
                     session->localAddress,
                   };
 
-                  platf::send(send_info);
+                  send_failed |= !platf::send(send_info);
                 }
+              }
+              if (blockIndex + 1 == fec_blocks_needed && x + 1 == shards.size()) {
+                last_send = diagnostics::clock::now();
               }
               frame_send_batch_latency_logger.second_point_now_and_log();
 
@@ -1900,8 +1992,6 @@ namespace stream {
                                          std::chrono::duration_cast<std::chrono::nanoseconds>(1ms) *
                                            ratecontrol_frame_packets_sent / ratecontrol_packets_in_1ms;
 
-          frame_network_latency_logger.second_point_now_and_log();
-
           BOOST_LOG(verbose) << "Sent Frame seq ["sv << packet->frame_index() << "] pts ["sv << timestamp
                              << "] shards ["sv << shards.size() << "/"sv << shards.percentage << "%]"sv
                              << (frame_is_dupe ? " Dupe" : "")
@@ -1913,9 +2003,18 @@ namespace stream {
         });
 
         session->video.lowseq = lowseq;
+        frame_network_latency_logger.second_point_now_and_log();
       } catch (const std::exception &e) {
+        if (packet_diagnostics) {
+          packet_diagnostics->record_send(frame_index, dequeued, last_send, true);
+        }
         BOOST_LOG(error) << "Broadcast video failed "sv << e.what();
         std::this_thread::sleep_for(100ms);
+        continue;
+      }
+
+      if (packet_diagnostics) {
+        packet_diagnostics->record_send(frame_index, dequeued, last_send, send_failed);
       }
     }
 
@@ -2274,6 +2373,10 @@ namespace stream {
       return session.client_cert;
     }
 
+    std::shared_ptr<diagnostics::session_t> video_diagnostics(session_t *session) {
+      return session ? session->diagnostics : nullptr;
+    }
+
     /**
      * @brief Stop the active streaming session and prevent new packets from being queued.
      */
@@ -2285,13 +2388,14 @@ namespace stream {
         return;
       }
 
+      super_screen::sessions().disconnect(session.launch_session_id);
       session.shutdown_event->raise(true);
     }
 
     /**
      * @brief Wait for worker threads owned by the session to exit.
      */
-    void join(session_t &session) {
+    void join(session_t &session, bool cancel_app) {
       // Current Nvidia drivers have a bug where NVENC can deadlock the encoder thread with hardware-accelerated
       // GPU scheduling enabled. If this happens, we will terminate ourselves and the service can restart.
       // The alternative is that Sunshine can never start another session until it's manually restarted.
@@ -2312,25 +2416,36 @@ namespace stream {
       session.audioThread.join();
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
       session.controlEnd.view();
+      diagnostics::finish_session(session.diagnostics);
       // Reset input on session stop to avoid stuck repeated keys
       BOOST_LOG(debug) << "Resetting Input..."sv;
       input::reset(session.input);
 
+      // Display restoration may wait for Windows to enumerate the original monitors.
+      // The encoder watchdog only covers worker shutdown.
+      task_pool.cancel(force_kill);
+      fg.disable();
+      rtsp_stream::launch_session_clear(session.launch_session_id);
+      const bool display_restored = super_screen::sessions().end(session.launch_session_id);
+
       // If this is the last session, invoke the platform callbacks
       if (--running_sessions == 0) {
-        bool revert_display_config {config::video.dd.config_revert_on_disconnect};
-        if (proc::proc.running()) {
+        // /cancel performs application and ordinary display cleanup on its HTTPS thread.
+        if (!cancel_app) {
+          bool revert_display_config {config::video.dd.config_revert_on_disconnect};
+          if (proc::proc.running()) {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
-          system_tray::update_tray_pausing(proc::proc.get_last_run_app_name());
+            system_tray::update_tray_pausing(proc::proc.get_last_run_app_name());
 #endif
-        } else {
-          // We have no app running and also no clients anymore.
-          revert_display_config = true;
-          input::terminate_gamepads();
-        }
+          } else {
+            // We have no app running and also no clients anymore.
+            revert_display_config = true;
+            input::terminate_gamepads();
+          }
 
-        if (revert_display_config) {
-          display_device::revert_configuration();
+          if (display_restored && !session.super_screen_launch && revert_display_config) {
+            display_device::revert_configuration();
+          }
         }
 
         platf::streaming_will_stop();
@@ -2353,13 +2468,17 @@ namespace stream {
       session.control.expected_peer_address = addr_string;
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
 
+      auto addr = boost::asio::ip::make_address(addr_string);
+      const auto &monitor = session.config.monitor;
+      const auto fps = monitor.framerateX100 > 0 ? monitor.framerateX100 / 100.0 : monitor.framerate;
+      session.diagnostics = diagnostics::start_session(monitor.width, monitor.height, fps);
+
       // Insert this session into the session list
       {
         auto lg = session.broadcast_ref->control_server._sessions.lock();
         session.broadcast_ref->control_server._sessions->push_back(&session);
       }
 
-      auto addr = boost::asio::ip::make_address(addr_string);
       session.video.peer.address(addr);
       session.video.peer.port(0);
 
@@ -2394,6 +2513,7 @@ namespace stream {
 
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
+      session->super_screen_launch = launch_session.super_screen_launch;
       session->client_cert = launch_session.client_cert;
       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
 

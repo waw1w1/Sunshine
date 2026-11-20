@@ -1,0 +1,329 @@
+/**
+ * @file tests/unit/platform/windows/test_hdr_tonemap.cpp
+ * @brief Render Sunshine's Windows HDR-to-SDR shaders on D3D11 WARP and verify the encoded pixel values.
+ */
+
+// test includes
+#include "../../../tests_common.h"
+
+#ifdef _WIN32
+  // standard includes
+  #include <array>
+  #include <cstdint>
+  #include <cstring>
+  #include <filesystem>
+  #include <span>
+  #include <vector>
+
+  // lib includes
+  #include <d3dcompiler.h>
+
+  // local includes
+  #include <src/platform/windows/display.h>
+  #include <src/video_colorspace.h>
+
+namespace {
+  namespace dxgi = platf::dxgi;
+
+  /// RGB channels stored as raw IEEE binary16 values for an scRGB texture.
+  using rgb16_t = std::array<std::uint16_t, 3>;
+
+  constexpr std::array<std::uint16_t, 8> gray_steps {0x0000, 0x3000, 0x3800, 0x3C00, 0x4000, 0x4400, 0x4800, 0x4A40};  ///< scRGB 0, 0.125, 0.5, 1, 2, 4, 8, and 12.5 (0 to 1000 nits).
+
+  /// The luminance staircase expressed as neutral RGB patches.
+  constexpr auto gray_patches = [] {
+    std::array<rgb16_t, gray_steps.size()> patches {};
+    for (std::size_t step = 0; step < patches.size(); ++step) {
+      patches[step].fill(gray_steps[step]);
+    }
+    return patches;
+  }();
+
+  /**
+   * @brief Render FP16 input patches into the same per-pass target formats used by Sunshine.
+   */
+  class warp_conversion_t {
+  public:
+    /**
+     * @brief Upload 4-by-2 solid patches with room to sample 4:2:0 chroma inside each patch.
+     * @param patches Patches ordered from left to right.
+     */
+    void initialize(std::span<const rgb16_t> patches) {
+      ASSERT_EQ(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), S_OK);
+      width = static_cast<UINT>(patches.size() * patch_width);
+      std::vector<std::array<std::uint16_t, 4>> row;
+      for (const auto &rgb : patches) {
+        const std::array<std::uint16_t, 4> rgba {rgb[0], rgb[1], rgb[2], 0x3C00};
+        row.insert(row.end(), patch_width, rgba);
+      }
+      auto pixels = row;
+      pixels.insert(pixels.end(), row.begin(), row.end());
+
+      D3D11_TEXTURE2D_DESC desc {};
+      desc.Width = width;
+      desc.Height = 2;
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      desc.SampleDesc.Count = 1;
+      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      const D3D11_SUBRESOURCE_DATA data {pixels.data(), static_cast<UINT>(width * sizeof(row.front())), 0};
+      dxgi::texture2d_t texture;
+      dxgi::shader_res_t source;
+      ASSERT_EQ(device->CreateTexture2D(&desc, &data, &texture), S_OK);
+      ASSERT_EQ(device->CreateShaderResourceView(texture.get(), nullptr, &source), S_OK);
+
+      D3D11_SAMPLER_DESC sampler_desc {};
+      sampler_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+      sampler_desc.AddressU = sampler_desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+      sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+      sampler_desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+      sampler_desc.MaxLOD = D3D11_FLOAT32_MAX;
+      dxgi::sampler_state_t sampler;
+      ASSERT_EQ(device->CreateSamplerState(&sampler_desc, &sampler), S_OK);
+      auto *sampler_handle = sampler.get();
+      auto *source_handle = source.get();
+      context->PSSetSamplers(0, 1, &sampler_handle);
+      context->PSSetShaderResources(0, 1, &source_handle);
+      context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    }
+
+    /**
+     * @brief Render with the source-tree shaders and sample inside each patch.
+     * @tparam Pixel Type matching the render target's pixel size.
+     * @param vertex_file Production vertex shader filename.
+     * @param pixel_file Production pixel shader filename.
+     * @param format Render-target view format.
+     * @param chroma_plane Whether to render at half resolution for YUV420 UV.
+     * @param tonemap Whether to compile the production HDR-to-SDR permutation.
+     * @param inverse_paper_white Reciprocal Windows SDR white level in scRGB units.
+     * @param colorspace Colorimetry and quantization used for the pass.
+     * @param output First row of patch samples, returned in left-to-right order.
+     * @param horizontal_scale Input width divided by output luma width.
+     */
+    template<class Pixel>
+    void render(const char *vertex_file, const char *pixel_file, DXGI_FORMAT format, bool chroma_plane, bool tonemap, float inverse_paper_white, const video::sunshine_colorspace_t &colorspace, std::vector<Pixel> &output, UINT horizontal_scale = 1) {
+      dxgi::blob_t vertex_blob, pixel_blob;
+      const D3D_SHADER_MACRO tonemap_defines[] {{"TONEMAP_HDR_TO_SDR", "1"}, {nullptr, nullptr}};
+      ASSERT_NO_FATAL_FAILURE(compile(vertex_file, "main_vs", "vs_5_0", nullptr, vertex_blob));
+      ASSERT_NO_FATAL_FAILURE(compile(pixel_file, "main_ps", "ps_5_0", tonemap ? tonemap_defines : nullptr, pixel_blob));
+
+      dxgi::vs_t vertex;
+      dxgi::ps_t pixel;
+      ASSERT_EQ(device->CreateVertexShader(vertex_blob->GetBufferPointer(), vertex_blob->GetBufferSize(), nullptr, &vertex), S_OK);
+      ASSERT_EQ(device->CreatePixelShader(pixel_blob->GetBufferPointer(), pixel_blob->GetBufferSize(), nullptr, &pixel), S_OK);
+      context->VSSetShader(vertex.get(), nullptr, 0);
+      context->PSSetShader(pixel.get(), nullptr, 0);
+
+      dxgi::buf_t subsample, rotation, matrix, tonemap_params;
+      const auto output_width = width / horizontal_scale;
+      const std::array<float, 4> subsample_value {1.f / output_width, 0.5f};
+      const std::array<std::int32_t, 4> rotation_value {};
+      const std::array<float, 4> tonemap_value {inverse_paper_white, colorspace.colorspace == video::colorspace_e::bt2020sdr ? 1.f : 0.f};
+      const auto *matrix_value = video::color_vectors_from_colorspace(colorspace, format != DXGI_FORMAT_R8G8B8A8_UINT);
+      ASSERT_NE(matrix_value, nullptr);
+      ASSERT_EQ(create_buffer(subsample_value, subsample), S_OK);
+      ASSERT_EQ(create_buffer(rotation_value, rotation), S_OK);
+      ASSERT_EQ(create_buffer(*matrix_value, matrix), S_OK);
+      ASSERT_EQ(create_buffer(tonemap_value, tonemap_params), S_OK);
+      ID3D11Buffer *vs_buffers[] {subsample.get(), rotation.get()};
+      ID3D11Buffer *ps_buffers[] {matrix.get(), tonemap_params.get()};
+      context->VSSetConstantBuffers(0, 2, vs_buffers);
+      context->PSSetConstantBuffers(0, 2, ps_buffers);
+
+      D3D11_TEXTURE2D_DESC desc {};
+      desc.Width = chroma_plane ? output_width / 2 : output_width;
+      desc.Height = chroma_plane ? 1 : 2;
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = format;
+      desc.SampleDesc.Count = 1;
+      desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+      dxgi::texture2d_t target, staging;
+      dxgi::render_target_t view;
+      ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, &target), S_OK);
+      ASSERT_EQ(device->CreateRenderTargetView(target.get(), nullptr, &view), S_OK);
+      const D3D11_VIEWPORT viewport {0, 0, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0, 1};
+      context->RSSetViewports(1, &viewport);
+      auto *view_handle = view.get();
+      context->OMSetRenderTargets(1, &view_handle, nullptr);
+      context->Draw(3, 0);
+      context->OMSetRenderTargets(0, nullptr, nullptr);
+
+      desc.Usage = D3D11_USAGE_STAGING;
+      desc.BindFlags = 0;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, &staging), S_OK);
+      context->CopyResource(staging.get(), target.get());
+      D3D11_MAPPED_SUBRESOURCE mapped;
+      output.resize(width / patch_width);
+      ASSERT_EQ(context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped), S_OK);
+      const auto *row = static_cast<const std::uint8_t *>(mapped.pData);
+      const auto patch_stride = patch_width / horizontal_scale / (chroma_plane ? 2 : 1);
+      for (std::size_t patch = 0; patch < output.size(); ++patch) {
+        const auto byte_offset = (patch * patch_stride + patch_stride / 2) * sizeof(Pixel);
+        std::memcpy(&output[patch], row + byte_offset, sizeof(Pixel));
+      }
+      context->Unmap(staging.get(), 0);
+    }
+
+  private:
+    /**
+     * @brief Compile a source file using the production compiler settings.
+     * @param filename Shader filename relative to the shader asset directory.
+     * @param entry Shader entry point.
+     * @param profile Shader model.
+     * @param defines Optional compiler macros.
+     * @param blob Resulting shader bytecode.
+     */
+    static void compile(const char *filename, const char *entry, const char *profile, const D3D_SHADER_MACRO *defines, dxgi::blob_t &blob) {
+      const auto path = std::filesystem::path(SUNSHINE_SHADERS_DIR) / filename;
+      dxgi::blob_t diagnostics;
+      const auto status = D3DCompileFromFile(path.c_str(), defines, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, profile, D3DCOMPILE_ENABLE_STRICTNESS, 0, &blob, &diagnostics);
+      ASSERT_EQ(status, S_OK) << filename << ": " << (diagnostics ? static_cast<const char *>(diagnostics->GetBufferPointer()) : "");
+    }
+
+    /**
+     * @brief Upload an aligned constant buffer.
+     * @tparam T Constant data type.
+     * @param value Constants to upload.
+     * @param buffer Resulting buffer.
+     * @return D3D11 result.
+     */
+    template<class T>
+    HRESULT create_buffer(const T &value, dxgi::buf_t &buffer) {
+      static_assert(sizeof(T) % 16 == 0);
+      D3D11_BUFFER_DESC desc {};
+      desc.ByteWidth = sizeof(T);
+      desc.Usage = D3D11_USAGE_IMMUTABLE;
+      desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+      const D3D11_SUBRESOURCE_DATA data {&value, 0, 0};
+      return device->CreateBuffer(&desc, &data, &buffer);
+    }
+
+    dxgi::device_t device;  ///< WARP device.
+    dxgi::device_ctx_t context;  ///< Immediate context.
+    static constexpr UINT patch_width = 4;  ///< Width of a solid input patch.
+    UINT width = 0;  ///< Width of the input texture in pixels.
+  };
+
+  constexpr auto luma_vs = "convert_yuv420_planar_y_vs.hlsl";  ///< Y plane vertex shader.
+  constexpr auto luma_linear_ps = "convert_yuv420_planar_y_ps_linear.hlsl";  ///< Linear FP16 Y plane pixel shader.
+  constexpr auto luma_pq_ps = "convert_yuv420_planar_y_ps_perceptual_quantizer.hlsl";  ///< HDR PQ Y plane pixel shader.
+  constexpr auto chroma_vs = "convert_yuv420_packed_uv_type0_vs.hlsl";  ///< UV plane vertex shader.
+  constexpr auto chroma_linear_ps = "convert_yuv420_packed_uv_type0_ps_linear.hlsl";  ///< Linear FP16 UV plane pixel shader.
+  constexpr video::sunshine_colorspace_t limited_rec709 {video::colorspace_e::rec709, false, 8};  ///< Limited-range SDR video.
+}  // namespace
+
+/**
+ * @brief Check that 8-bit SDR preserves distinct HDR highlight levels and correctly handles both video ranges.
+ */
+TEST(WindowsHdrTonemapTest, RetainsHighlightStepsAcrossSdrRanges) {
+  warp_conversion_t warp;
+  ASSERT_NO_FATAL_FAILURE(warp.initialize(gray_patches));
+  std::vector<std::uint8_t> limited, full, legacy, higher_paper_white;
+  ASSERT_NO_FATAL_FAILURE(warp.render(luma_vs, luma_linear_ps, DXGI_FORMAT_R8_UNORM, false, true, 1.f, limited_rec709, limited));
+  ASSERT_NO_FATAL_FAILURE(warp.render(luma_vs, luma_linear_ps, DXGI_FORMAT_R8_UNORM, false, true, 1.f, {video::colorspace_e::rec709, true, 8}, full));
+  ASSERT_NO_FATAL_FAILURE(warp.render(luma_vs, luma_linear_ps, DXGI_FORMAT_R8_UNORM, false, false, 1.f, limited_rec709, legacy));
+  ASSERT_NO_FATAL_FAILURE(warp.render(luma_vs, luma_linear_ps, DXGI_FORMAT_R8_UNORM, false, true, 0.5f, limited_rec709, higher_paper_white));
+  // Reference code values for the highlight curve followed by the exact sRGB transfer function.
+  constexpr std::array expected_limited {16, 101, 177, 214, 226, 231, 233, 234};
+  constexpr std::array expected_full {0, 99, 188, 231, 245, 250, 253, 254};
+  for (std::size_t step = 0; step < gray_steps.size(); ++step) {
+    EXPECT_NEAR(limited[step], expected_limited[step], 1) << "step " << step;
+    EXPECT_NEAR(full[step], expected_full[step], 1) << "step " << step;
+  }
+  EXPECT_EQ(limited[0], 16);
+  EXPECT_EQ(full[0], 0);
+  EXPECT_EQ(limited[1], legacy[1]);
+  EXPECT_EQ(limited[2], legacy[2]);
+  EXPECT_EQ(limited[2], higher_paper_white[3]);
+  EXPECT_EQ(limited[3], higher_paper_white[4]);
+  EXPECT_EQ(limited[4], higher_paper_white[5]);
+  for (std::size_t step = 4; step < gray_steps.size(); ++step) {
+    EXPECT_GT(limited[step], limited[step - 1]) << "step " << step;
+    EXPECT_GT(full[step], full[step - 1]) << "step " << step;
+    EXPECT_EQ(legacy[step], legacy[3]) << "step " << step;
+  }
+}
+
+/**
+ * @brief Check that gray stays neutral, extended scRGB colors retain their hue, and limited-range codes stay legal.
+ */
+TEST(WindowsHdrTonemapTest, PreservesHueAndNeutralChromaIn420And444) {
+  // Neutral gray, extended red with a negative green channel, and extended blue with a negative red channel.
+  constexpr std::array patches {rgb16_t {0x4400, 0x4400, 0x4400}, rgb16_t {0x4800, 0xB400, 0x3800}, rgb16_t {0xB400, 0x3800, 0x4800}};
+  warp_conversion_t warp;
+  ASSERT_NO_FATAL_FAILURE(warp.initialize(patches));
+  std::vector<std::uint8_t> luma;
+  std::vector<std::array<std::uint8_t, 2>> chroma;
+  std::vector<std::array<std::uint8_t, 4>> packed;
+  ASSERT_NO_FATAL_FAILURE(warp.render(luma_vs, luma_linear_ps, DXGI_FORMAT_R8_UNORM, false, true, 1.f, limited_rec709, luma));
+  ASSERT_NO_FATAL_FAILURE(warp.render(chroma_vs, chroma_linear_ps, DXGI_FORMAT_R8G8_UNORM, true, true, 1.f, limited_rec709, chroma));
+  ASSERT_NO_FATAL_FAILURE(warp.render("convert_yuv444_packed_vs.hlsl", "convert_yuv444_packed_ayuv_ps_linear.hlsl", DXGI_FORMAT_R8G8B8A8_UINT, false, true, 1.f, limited_rec709, packed));
+  EXPECT_EQ(chroma[0][0], 128);
+  EXPECT_EQ(chroma[0][1], 128);
+  EXPECT_GT(chroma[1][1], 128);
+  EXPECT_GT(chroma[2][0], 128);
+  for (std::size_t patch = 0; patch < patches.size(); ++patch) {
+    EXPECT_GE(luma[patch], 16);
+    EXPECT_LE(luma[patch], 235);
+    EXPECT_NEAR(luma[patch], packed[patch][2], 1);
+    EXPECT_NEAR(chroma[patch][0], packed[patch][1], 1);
+    EXPECT_NEAR(chroma[patch][1], packed[patch][0], 1);
+    for (const auto code : chroma[patch]) {
+      EXPECT_GE(code, 16);
+      EXPECT_LE(code, 240);
+    }
+  }
+}
+
+/**
+ * @brief Check that 10-bit HDR still encodes absolute luminance as BT.2020/PQ.
+ */
+TEST(WindowsHdrTonemapTest, KeepsPqOutputInTenBitHdr) {
+  warp_conversion_t warp;
+  ASSERT_NO_FATAL_FAILURE(warp.initialize(gray_patches));
+  std::vector<std::uint16_t> luma;
+  ASSERT_NO_FATAL_FAILURE(warp.render(luma_vs, luma_pq_ps, DXGI_FORMAT_R16_UNORM, false, false, 1.f, {video::colorspace_e::bt2020, false, 10}, luma));
+  constexpr std::array expected_codes {64, 327, 431, 490, 551, 615, 680, 723};
+  for (std::size_t step = 0; step < gray_steps.size(); ++step) {
+    EXPECT_NEAR(luma[step] >> 6, expected_codes[step], 1) << "step " << step;
+  }
+}
+
+/**
+ * @brief Verify 10-bit Rec.2020 SDR color conversion and downscale chroma after tone mapping.
+ */
+TEST(WindowsHdrTonemapTest, DownscalesToneMappedChromaInTenBitRec2020Sdr) {
+  // Black, a bright red highlight, dim blue, and gray.
+  constexpr std::array patches {rgb16_t {}, rgb16_t {0x4800, 0x3400, 0x3800}, rgb16_t {0, 0x3000, 0x3800}, rgb16_t {0x3400, 0x3400, 0x3400}};
+  constexpr video::sunshine_colorspace_t rec2020_sdr {video::colorspace_e::bt2020sdr, false, 10};
+  constexpr video::sunshine_colorspace_t rec709_sdr {video::colorspace_e::rec709, false, 10};
+  warp_conversion_t warp;
+  ASSERT_NO_FATAL_FAILURE(warp.initialize(patches));
+  std::vector<std::array<std::uint16_t, 2>> rec2020, rec709, downscaled;
+  ASSERT_NO_FATAL_FAILURE(warp.render(chroma_vs, chroma_linear_ps, DXGI_FORMAT_R16G16_UNORM, true, true, 1.f, rec2020_sdr, rec2020));
+  ASSERT_NO_FATAL_FAILURE(warp.render(chroma_vs, chroma_linear_ps, DXGI_FORMAT_R16G16_UNORM, true, true, 1.f, rec709_sdr, rec709));
+  ASSERT_NO_FATAL_FAILURE(warp.render("convert_yuv420_packed_uv_type0s_vs.hlsl", "convert_yuv420_packed_uv_type0s_ps_linear.hlsl", DXGI_FORMAT_R16G16_UNORM, true, true, 1.f, rec2020_sdr, downscaled, 2));
+
+  EXPECT_EQ(rec2020[0], rec709[0]);
+  EXPECT_GT(rec2020[1][1], rec2020[0][1]);
+  EXPECT_GT(rec2020[2][0], rec2020[0][0]);
+  // Reference UNORM readback after converting the dim blue patch to Rec.2020.
+  EXPECT_NEAR(rec2020[2][0], 43075, 2);
+  EXPECT_NEAR(rec2020[2][1], 29085, 2);
+  EXPECT_LT(rec2020[2][0], rec709[2][0]);
+  EXPECT_GT(rec2020[2][1], rec709[2][1]);
+
+  ASSERT_EQ(downscaled.size(), patches.size());
+  for (std::size_t channel = 0; channel < downscaled[0].size(); ++channel) {
+    // The 1:2:1 horizontal kernel clamps the left tap at the edge. Subsequent
+    // left taps hit the previous patch, while center and right hit the current patch.
+    EXPECT_EQ(downscaled[0][channel], rec2020[0][channel]);
+    for (std::size_t patch = 1; patch < patches.size(); ++patch) {
+      EXPECT_NEAR(downscaled[patch][channel], (rec2020[patch - 1][channel] + 3 * rec2020[patch][channel]) / 4.0, 1);
+    }
+  }
+}
+#endif

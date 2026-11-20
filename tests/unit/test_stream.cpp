@@ -8,6 +8,7 @@
 
 // standard includes
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -21,6 +22,7 @@
 
 // local includes
 #include <src/network.h>
+#include <src/stream_client_feedback.h>
 
 namespace stream {
   std::vector<uint8_t> concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2);
@@ -137,4 +139,97 @@ TEST(ControlPacketTests, AcceptsTypeAndPayload) {
   ASSERT_TRUE(message);
   EXPECT_EQ(message->first, 0x0206);
   EXPECT_EQ(message->second, "abc");
+}
+
+namespace {
+  /**
+   * @brief Make a Moonlight FEC report with three missing data packets and enough parity for recovery.
+   * @param frame Frame index encoded in big-endian order.
+   * @param block Zero-based FEC block index.
+   * @param block_count Number of FEC blocks in the frame.
+   * @return Encoded control payload.
+   */
+  std::string fec_report(std::uint32_t frame, char block = 0, char block_count = 1) {
+    using namespace std::string_literals;
+    auto report =
+      "\x00\x00\x00\x00"  // Frame index.
+      "\x00\x14"  // Highest received sequence number.
+      "\x00\x11"  // Next contiguous sequence number.
+      "\x00\x01"  // Missing packets before the highest received sequence number.
+      "\x00\x14"  // Total data packets.
+      "\x00\x04"  // Total parity packets.
+      "\x00\x11"  // Received data packets.
+      "\x00\x03"  // Received parity packets.
+      "\x14\x00\x01"s;  // FEC percentage, block index, and block count.
+    report[0] = static_cast<char>(frame >> 24);
+    report[1] = static_cast<char>(frame >> 16);
+    report[2] = static_cast<char>(frame >> 8);
+    report[3] = static_cast<char>(frame);
+    report[19] = block;
+    report[20] = block_count;
+    return report;
+  }
+}  // namespace
+
+TEST(ClientFecFeedbackTests, ClassifiesDeficitFromBigEndianDataAndParityCounts) {
+  stream::client_fec_feedback_t feedback;
+
+  const auto recovery_threshold_met = feedback.accept(fec_report(0x12345678));
+  ASSERT_TRUE(recovery_threshold_met);
+  EXPECT_EQ(recovery_threshold_met->missing_data_packets, 3);
+  EXPECT_FALSE(recovery_threshold_met->insufficient_shards);
+
+  auto report = fec_report(0x12345679);
+  report[10] = 1;  // 276 data packets in a large block with FEC disabled.
+  report[14] = 1;  // 273 received data packets.
+  report[13] = report[17] = report[18] = 0;
+  const auto recovery_threshold_not_met = feedback.accept(report);
+  ASSERT_TRUE(recovery_threshold_not_met);
+  EXPECT_EQ(recovery_threshold_not_met->missing_data_packets, 3);
+  EXPECT_TRUE(recovery_threshold_not_met->insufficient_shards);
+}
+
+TEST(ClientFecFeedbackTests, RejectsInvalidReportsWithoutConsumingTheBlock) {
+  stream::client_fec_feedback_t feedback;
+  const auto valid = fec_report(123);
+  for (std::size_t length = 0; length < valid.size(); ++length) {
+    EXPECT_FALSE(feedback.accept(std::string_view {valid}.substr(0, length)));
+  }
+  EXPECT_FALSE(feedback.accept(valid + '\0'));
+  EXPECT_FALSE(feedback.accept(fec_report(123, 0, 0)));
+  EXPECT_FALSE(feedback.accept(fec_report(123, 0, 5)));
+  EXPECT_FALSE(feedback.accept(fec_report(123, 1, 1)));
+
+  auto report = valid;
+  report[11] = report[15] = 0;
+  EXPECT_FALSE(feedback.accept(report));
+  report = valid;
+  report[15] = 21;
+  EXPECT_FALSE(feedback.accept(report));
+  report = valid;
+  report[17] = 5;
+  EXPECT_FALSE(feedback.accept(report));
+  EXPECT_TRUE(feedback.accept(valid));
+}
+
+TEST(ClientFecFeedbackTests, CountsEachBlockOnceAcrossUnsequencedReportsAndFrameWraparound) {
+  stream::client_fec_feedback_t feedback;
+  EXPECT_TRUE(feedback.accept(fec_report(0xFFFFFFFF, 1, 4)));
+  EXPECT_TRUE(feedback.accept(fec_report(0)));
+  EXPECT_FALSE(feedback.accept(fec_report(0xFFFFFFFF, 1, 4)));
+  EXPECT_TRUE(feedback.accept(fec_report(0xFFFFFFFF, 3, 4)));
+  EXPECT_TRUE(feedback.accept(fec_report(0xFFFFFFFE)));
+  EXPECT_FALSE(feedback.accept(fec_report(0)));
+}
+
+TEST(ClientFecFeedbackTests, ExpiresFramesOutsideTheDeduplicationWindow) {
+  stream::client_fec_feedback_t feedback;
+  EXPECT_TRUE(feedback.accept(fec_report(100)));
+  EXPECT_TRUE(feedback.accept(fec_report(355)));
+  EXPECT_FALSE(feedback.accept(fec_report(100)));
+  EXPECT_TRUE(feedback.accept(fec_report(356)));
+  EXPECT_FALSE(feedback.accept(fec_report(100, 1, 2)));
+  EXPECT_TRUE(feedback.accept(fec_report(612)));
+  EXPECT_TRUE(feedback.accept(fec_report(611)));
+  EXPECT_FALSE(feedback.accept(fec_report(356, 1, 2)));
 }

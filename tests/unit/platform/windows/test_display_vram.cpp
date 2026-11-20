@@ -1,6 +1,6 @@
 /**
  * @file tests/unit/platform/windows/test_display_vram.cpp
- * @brief Tests for Windows FP16 shader selection and cursor mask conversion.
+ * @brief Tests for Windows capture formats, white-level lookup, shader selection, and cursor masks.
  */
 
 // test includes
@@ -36,6 +36,133 @@ namespace platf::dxgi {
    */
   util::buffer_t<std::uint8_t> make_cursor_alpha_image(const util::buffer_t<std::uint8_t> &img_data, DXGI_OUTDUPL_POINTER_SHAPE_INFO shape_info);
 }  // namespace platf::dxgi
+
+namespace {
+  /**
+   * @brief Simulate two CCD sources with independent target white levels and configurable query failures.
+   */
+  struct white_display_api_t {
+    static inline thread_local white_display_api_t *active;  ///< State used by WINAPI callbacks on the calling thread.
+
+    LONG size_status = ERROR_SUCCESS;  ///< Result of sizing the topology buffers.
+    LONG query_status = ERROR_SUCCESS;  ///< Result after any transient topology changes.
+    LONG white_status = ERROR_SUCCESS;  ///< Result of reading the selected display's white level.
+    ULONG white_level = 3750;  ///< Selected display's white level in thousandths of 80 nits.
+    unsigned changes = 0;  ///< Number of queries that fail because the topology changed.
+    unsigned size_calls = 0;  ///< Number of buffer size requests.
+    unsigned query_calls = 0;  ///< Number of path queries.
+    unsigned white_calls = 0;  ///< Number of target white level requests.
+
+    /** @brief Attach the fake state to callbacks for this test thread. */
+    white_display_api_t() {
+      active = this;
+    }
+
+    /** @brief Detach the fake state before it goes out of scope. */
+    ~white_display_api_t() {
+      active = nullptr;
+    }
+
+    /** @brief Report buffer sizes and verify that the query requests active paths. */
+    static LONG WINAPI sizes(UINT32 flags, UINT32 *paths, UINT32 *modes) {
+      EXPECT_EQ(flags, QDC_ONLY_ACTIVE_PATHS);
+      ++active->size_calls;
+      *paths = 3;
+      *modes = 2;
+      return active->size_status;
+    }
+
+    /** @brief Supply two paths in priority order, with different source and target identifiers. */
+    static LONG WINAPI query(UINT32 flags, UINT32 *count, DISPLAYCONFIG_PATH_INFO *paths, UINT32 *mode_count, DISPLAYCONFIG_MODE_INFO *, DISPLAYCONFIG_TOPOLOGY_ID *) {
+      EXPECT_EQ(flags, QDC_ONLY_ACTIVE_PATHS);
+      ++active->query_calls;
+      if (active->query_calls <= active->changes) {
+        return ERROR_INSUFFICIENT_BUFFER;
+      }
+      for (UINT32 i = 0; i < 2; ++i) {
+        paths[i].sourceInfo.id = 10 + i;
+        paths[i].sourceInfo.adapterId.LowPart = 40;
+        paths[i].targetInfo.id = 20 + i;
+        paths[i].targetInfo.adapterId.LowPart = 50 + i;
+      }
+      *count = 2;
+      *mode_count = 0;
+      return active->query_status;
+    }
+
+    /** @brief Return the source's GDI name or the matched target's white level. */
+    static LONG WINAPI info(DISPLAYCONFIG_DEVICE_INFO_HEADER *header) {
+      if (header->type == DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME) {
+        EXPECT_EQ(header->adapterId.LowPart, 40U);
+        if (header->id != 10 && header->id != 11) {
+          return ERROR_NOT_FOUND;
+        }
+        auto &source = *reinterpret_cast<DISPLAYCONFIG_SOURCE_DEVICE_NAME *>(header);
+        std::ranges::copy(header->id == 10 ? std::wstring_view(L"DISPLAY1") : std::wstring_view(L"DISPLAY2"), source.viewGdiDeviceName);
+        return ERROR_SUCCESS;
+      }
+      EXPECT_EQ(header->type, DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL);
+      EXPECT_EQ(header->id, 21U);
+      EXPECT_EQ(header->adapterId.LowPart, 51U);
+      ++active->white_calls;
+      auto &white = *reinterpret_cast<DISPLAYCONFIG_SDR_WHITE_LEVEL *>(header);
+      white.SDRWhiteLevel = active->white_level;
+      return active->white_status;
+    }
+
+    /** @brief Return the callbacks used by the production CCD query. */
+    static platf::dxgi::sdr_white_display_api_t api() {
+      return {sizes, query, info};
+    }
+  };
+}  // namespace
+
+TEST(WindowsSdrWhiteTest, ReadsWhiteLevelFromTheTargetOfTheMatchingGdiSource) {
+  white_display_api_t display;
+  display.changes = 1;
+  EXPECT_FLOAT_EQ(platf::dxgi::query_sdr_white_scrgb(L"DISPLAY2", display.api()), 3.75f);
+  EXPECT_EQ(display.size_calls, 2U);
+  EXPECT_EQ(display.query_calls, 2U);
+  EXPECT_EQ(display.white_calls, 1U);
+
+  EXPECT_FLOAT_EQ(platf::dxgi::query_sdr_white_scrgb(L"DISPLAY3", display.api()), 2.5f);
+  EXPECT_EQ(display.white_calls, 1U);
+}
+
+TEST(WindowsSdrWhiteTest, FallsBackWhenWindowsReportsZeroOrAQueryFails) {
+  white_display_api_t display;
+  display.white_level = 0;
+  EXPECT_FLOAT_EQ(platf::dxgi::query_sdr_white_scrgb(L"DISPLAY2", display.api()), 2.5f);
+  display.white_level = 3750;
+  display.white_status = ERROR_ACCESS_DENIED;
+  EXPECT_FLOAT_EQ(platf::dxgi::query_sdr_white_scrgb(L"DISPLAY2", display.api()), 2.5f);
+
+  display.query_status = ERROR_ACCESS_DENIED;
+  EXPECT_FLOAT_EQ(platf::dxgi::query_sdr_white_scrgb(L"DISPLAY2", display.api()), 2.5f);
+  display.size_status = ERROR_ACCESS_DENIED;
+  EXPECT_FLOAT_EQ(platf::dxgi::query_sdr_white_scrgb(L"DISPLAY2", display.api()), 2.5f);
+  EXPECT_FLOAT_EQ(platf::dxgi::query_sdr_white_scrgb({}, display.api()), 2.5f);
+  EXPECT_EQ(display.white_calls, 2U);
+  EXPECT_EQ(display.size_calls, 4U);
+  EXPECT_EQ(display.query_calls, 3U);
+}
+
+TEST(WindowsSdrWhiteTest, StopsRetryingWhenTheTopologyKeepsChanging) {
+  white_display_api_t display;
+  display.changes = 20;
+  EXPECT_FLOAT_EQ(platf::dxgi::query_sdr_white_scrgb(L"DISPLAY2", display.api()), 2.5f);
+  EXPECT_EQ(display.size_calls, 8U);
+  EXPECT_EQ(display.query_calls, 8U);
+  EXPECT_EQ(display.white_calls, 0U);
+}
+
+TEST(WindowsWgcFormatTest, PreservesTheSdrRamFormatAndSelectsFp16ForHighDepthOrGpuHdrCapture) {
+  using platf::dxgi::select_wgc_capture_format;
+  EXPECT_EQ(select_wgc_capture_format(false, false), DXGI_FORMAT_B8G8R8A8_UNORM);
+  EXPECT_EQ(select_wgc_capture_format(true, false), DXGI_FORMAT_R16G16B16A16_FLOAT);
+  EXPECT_EQ(select_wgc_capture_format(false, true), DXGI_FORMAT_R16G16B16A16_FLOAT);
+  EXPECT_EQ(select_wgc_capture_format(true, true), DXGI_FORMAT_R16G16B16A16_FLOAT);
+}
 
 TEST(WindowsCursorTest, DecodesEveryMonochromeMaskCombinationAcrossByteBoundaries) {
   // Each pair of AND/XOR bits selects black, white, transparent, or inverted.
@@ -113,9 +240,9 @@ using platf::dxgi::fp16_transfer_e;
 using platf::dxgi::select_fp16_transfer;
 
 /**
- * @brief Encoder output format, HDR state, option state, and expected FP16 transfer.
+ * @brief Encoder output format, display and stream HDR states, option state, and expected FP16 transfer.
  */
-using Fp16TransferParam = std::tuple<DXGI_FORMAT, bool, bool, fp16_transfer_e>;
+using Fp16TransferParam = std::tuple<DXGI_FORMAT, bool, bool, bool, fp16_transfer_e>;
 
 /**
  * @brief Parameterized coverage for every output format with HDR and the opt-in option toggled.
@@ -123,20 +250,20 @@ using Fp16TransferParam = std::tuple<DXGI_FORMAT, bool, bool, fp16_transfer_e>;
 struct Fp16TransferTest: testing::TestWithParam<Fp16TransferParam> {};
 
 TEST_P(Fp16TransferTest, SelectsExpectedTransfer) {
-  const auto &[format, hdr, gamma_encoded_sdr, expected] = GetParam();
+  const auto &[format, display_hdr, stream_hdr, gamma_encoded_sdr, expected] = GetParam();
 
-  EXPECT_EQ(expected, select_fp16_transfer(format, hdr, gamma_encoded_sdr));
+  EXPECT_EQ(expected, select_fp16_transfer(format, display_hdr, stream_hdr, gamma_encoded_sdr));
 }
 
 INSTANTIATE_TEST_SUITE_P(
   LinearSdrByDefault,
   Fp16TransferTest,
   testing::Values(
-    Fp16TransferParam {DXGI_FORMAT_NV12, false, false, fp16_transfer_e::linear},
-    Fp16TransferParam {DXGI_FORMAT_P010, false, false, fp16_transfer_e::linear},
-    Fp16TransferParam {DXGI_FORMAT_R16_UINT, false, false, fp16_transfer_e::linear},
-    Fp16TransferParam {DXGI_FORMAT_AYUV, false, false, fp16_transfer_e::linear},
-    Fp16TransferParam {DXGI_FORMAT_Y410, false, false, fp16_transfer_e::linear}
+    Fp16TransferParam {DXGI_FORMAT_NV12, false, false, false, fp16_transfer_e::linear},
+    Fp16TransferParam {DXGI_FORMAT_P010, false, false, false, fp16_transfer_e::linear},
+    Fp16TransferParam {DXGI_FORMAT_R16_UINT, false, false, false, fp16_transfer_e::linear},
+    Fp16TransferParam {DXGI_FORMAT_AYUV, false, false, false, fp16_transfer_e::linear},
+    Fp16TransferParam {DXGI_FORMAT_Y410, false, false, false, fp16_transfer_e::linear}
   )
 );
 
@@ -144,28 +271,44 @@ INSTANTIATE_TEST_SUITE_P(
   GammaEncodedSdrWhenEnabled,
   Fp16TransferTest,
   testing::Values(
-    Fp16TransferParam {DXGI_FORMAT_NV12, false, true, fp16_transfer_e::gamma_encoded},
-    Fp16TransferParam {DXGI_FORMAT_P010, false, true, fp16_transfer_e::gamma_encoded},
-    Fp16TransferParam {DXGI_FORMAT_R16_UINT, false, true, fp16_transfer_e::gamma_encoded},
-    Fp16TransferParam {DXGI_FORMAT_AYUV, false, true, fp16_transfer_e::gamma_encoded},
-    Fp16TransferParam {DXGI_FORMAT_Y410, false, true, fp16_transfer_e::gamma_encoded}
+    Fp16TransferParam {DXGI_FORMAT_NV12, false, false, true, fp16_transfer_e::gamma_encoded},
+    Fp16TransferParam {DXGI_FORMAT_P010, false, false, true, fp16_transfer_e::gamma_encoded},
+    Fp16TransferParam {DXGI_FORMAT_R16_UINT, false, false, true, fp16_transfer_e::gamma_encoded},
+    Fp16TransferParam {DXGI_FORMAT_AYUV, false, false, true, fp16_transfer_e::gamma_encoded},
+    Fp16TransferParam {DXGI_FORMAT_Y410, false, false, true, fp16_transfer_e::gamma_encoded}
   )
 );
 
 INSTANTIATE_TEST_SUITE_P(
-  HdrUnaffectedByOption,
+  PqStreamUnaffectedByGammaOverride,
   Fp16TransferTest,
   testing::Values(
-    Fp16TransferParam {DXGI_FORMAT_NV12, true, false, fp16_transfer_e::linear},
-    Fp16TransferParam {DXGI_FORMAT_NV12, true, true, fp16_transfer_e::linear},
-    Fp16TransferParam {DXGI_FORMAT_P010, true, false, fp16_transfer_e::perceptual_quantizer},
-    Fp16TransferParam {DXGI_FORMAT_P010, true, true, fp16_transfer_e::perceptual_quantizer},
-    Fp16TransferParam {DXGI_FORMAT_R16_UINT, true, false, fp16_transfer_e::perceptual_quantizer},
-    Fp16TransferParam {DXGI_FORMAT_R16_UINT, true, true, fp16_transfer_e::perceptual_quantizer},
-    Fp16TransferParam {DXGI_FORMAT_AYUV, true, false, fp16_transfer_e::linear},
-    Fp16TransferParam {DXGI_FORMAT_AYUV, true, true, fp16_transfer_e::linear},
-    Fp16TransferParam {DXGI_FORMAT_Y410, true, false, fp16_transfer_e::perceptual_quantizer},
-    Fp16TransferParam {DXGI_FORMAT_Y410, true, true, fp16_transfer_e::perceptual_quantizer}
+    Fp16TransferParam {DXGI_FORMAT_NV12, true, true, false, fp16_transfer_e::linear},
+    Fp16TransferParam {DXGI_FORMAT_NV12, true, true, true, fp16_transfer_e::linear},
+    Fp16TransferParam {DXGI_FORMAT_P010, true, true, false, fp16_transfer_e::perceptual_quantizer},
+    Fp16TransferParam {DXGI_FORMAT_P010, true, true, true, fp16_transfer_e::perceptual_quantizer},
+    Fp16TransferParam {DXGI_FORMAT_R16_UINT, true, true, false, fp16_transfer_e::perceptual_quantizer},
+    Fp16TransferParam {DXGI_FORMAT_R16_UINT, true, true, true, fp16_transfer_e::perceptual_quantizer},
+    Fp16TransferParam {DXGI_FORMAT_AYUV, true, true, false, fp16_transfer_e::linear},
+    Fp16TransferParam {DXGI_FORMAT_AYUV, true, true, true, fp16_transfer_e::linear},
+    Fp16TransferParam {DXGI_FORMAT_Y410, true, true, false, fp16_transfer_e::perceptual_quantizer},
+    Fp16TransferParam {DXGI_FORMAT_Y410, true, true, true, fp16_transfer_e::perceptual_quantizer}
+  )
+);
+INSTANTIATE_TEST_SUITE_P(
+  HdrToSdrAcrossFormats,
+  Fp16TransferTest,
+  testing::Values(
+    Fp16TransferParam {DXGI_FORMAT_NV12, true, false, false, fp16_transfer_e::tone_mapped},
+    Fp16TransferParam {DXGI_FORMAT_NV12, true, false, true, fp16_transfer_e::tone_mapped},
+    Fp16TransferParam {DXGI_FORMAT_P010, true, false, false, fp16_transfer_e::tone_mapped},
+    Fp16TransferParam {DXGI_FORMAT_P010, true, false, true, fp16_transfer_e::tone_mapped},
+    Fp16TransferParam {DXGI_FORMAT_R16_UINT, true, false, false, fp16_transfer_e::tone_mapped},
+    Fp16TransferParam {DXGI_FORMAT_R16_UINT, true, false, true, fp16_transfer_e::tone_mapped},
+    Fp16TransferParam {DXGI_FORMAT_AYUV, true, false, false, fp16_transfer_e::tone_mapped},
+    Fp16TransferParam {DXGI_FORMAT_AYUV, true, false, true, fp16_transfer_e::tone_mapped},
+    Fp16TransferParam {DXGI_FORMAT_Y410, true, false, false, fp16_transfer_e::tone_mapped},
+    Fp16TransferParam {DXGI_FORMAT_Y410, true, false, true, fp16_transfer_e::tone_mapped}
   )
 );
 #endif

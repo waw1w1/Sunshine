@@ -16,6 +16,13 @@ install(TARGETS audio-info RUNTIME DESTINATION "tools" COMPONENT audio)
 # Mandatory tools
 install(TARGETS sunshinesvc RUNTIME DESTINATION "tools" COMPONENT application)
 
+if(SUNSHINE_PACKAGE_SUPER_SCREEN)
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64")
+        message(FATAL_ERROR "The bundled Virtual Display Driver requires Windows x64.")
+    endif()
+    include("${CMAKE_CURRENT_LIST_DIR}/windows_super_screen.cmake")
+endif()
+
 # Mandatory scripts
 install(FILES
         "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/sunshine-setup.ps1"

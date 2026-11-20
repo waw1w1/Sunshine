@@ -678,6 +678,24 @@ namespace {
 
 using namespace std::chrono_literals;
 
+TEST(DisplayDeviceRevert, ExclusiveScreenDefersAndResumesRestoration) {
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  manager->set_keep_pending(false);
+  auto *observed = manager.get();
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  display_device::pause_configuration(true);
+  display_device::revert_configuration();
+  display_device::pause_configuration(true);
+  EXPECT_EQ(observed->progress().revert_calls, 0);
+  EXPECT_EQ(display_device::map_output_name("panel"), "panel");
+  display_device::pause_configuration(false);
+  display_device::pause_configuration(false);
+  EXPECT_EQ(observed->progress().revert_calls, 1);
+}
+
 TEST(DisplayDeviceRevert, CompletedRevertStopsTheRetryLoop) {
   [[maybe_unused]] const display_device_revert_guard_t guard;
   display_device::test_set_retry_interval(30ms);

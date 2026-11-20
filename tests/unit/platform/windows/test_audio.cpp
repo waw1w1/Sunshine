@@ -9,13 +9,17 @@
 #ifdef _WIN32
   // standard includes
   #include <array>
+  #include <chrono>
   #include <cstdlib>
   #include <cstring>
   #include <functional>
   #include <tuple>
   #include <type_traits>
+  #include <vector>
 
   // platform includes
+  #include <audioclient.h>
+  #include <endpointvolume.h>
   #include <mmdeviceapi.h>
   #include <mmreg.h>
   #include <propsys.h>
@@ -23,16 +27,19 @@
   // local includes
   #include "src/config.h"
   #include "src/platform/common.h"
+  #include "src/platform/windows/audio_restore.h"
 
 namespace platf::audio::tests {
   std::vector<WAVEFORMATEXTENSIBLE> virtual_sink_waveformats(WORD channel_count);
   int initialize_audio_control(const std::function<std::remove_pointer_t<decltype(&CoCreateInstance)>> &create_instance);
   std::optional<sink_t> configured_sink_info();
+  bool finish_test_capture(IMMDeviceEnumerator *enumerator, bool mute);
   int set_external_sink(const std::string &sink);
   bool sink_device_available(const std::string &sink, IMMDeviceEnumerator *device_enum);
   bool microphone_available(const std::string &assigned_sink, const std::string &configured_sink, IMMDeviceEnumerator *device_enum);
   bool capture_follows_default_device(IMMDeviceEnumerator *device_enum, IMMDevice *capture_device);
-  capture_e simulate_default_device_change(bool follows_default_device, bool install_callback, bool render_device_changed, int &callback_count);
+  std::vector<bool> check_default_endpoint_changes(IMMDeviceEnumerator *device_enum, const std::vector<std::chrono::milliseconds> &times);
+  capture_e sample_with_endpoint_notifications(IMMDeviceEnumerator *device_enum, IMMDevice *capture_device, IAudioCaptureClient *audio_capture, const std::function<void(IMMNotificationClient &)> &notify = {});
 }  // namespace platf::audio::tests
 
 namespace {
@@ -91,6 +98,99 @@ namespace {
     std::wstring friendly_name;
   };
 
+  /** @brief Endpoint volume recording actual WASAPI mute calls. */
+  class fake_volume_t final: public IAudioEndpointVolume {
+  public:
+    BOOL muted = FALSE;
+    unsigned writes = 0;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **) override {
+      return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+      return 1;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+      return 1;
+    }
+
+    HRESULT STDMETHODCALLTYPE RegisterControlChangeNotify(IAudioEndpointVolumeCallback *) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE UnregisterControlChangeNotify(IAudioEndpointVolumeCallback *) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetChannelCount(UINT *) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetMasterVolumeLevel(FLOAT, LPCGUID) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetMasterVolumeLevelScalar(FLOAT, LPCGUID) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetMasterVolumeLevel(FLOAT *) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetMasterVolumeLevelScalar(FLOAT *) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetChannelVolumeLevel(UINT, FLOAT, LPCGUID) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetChannelVolumeLevelScalar(UINT, FLOAT, LPCGUID) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetChannelVolumeLevel(UINT, FLOAT *) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetChannelVolumeLevelScalar(UINT, FLOAT *) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetMute(BOOL value, LPCGUID) override {
+      muted = value;
+      ++writes;
+      return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetMute(WINBOOL *) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetVolumeStepInfo(UINT *, UINT *) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE VolumeStepUp(LPCGUID) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE VolumeStepDown(LPCGUID) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryHardwareSupport(DWORD *) override {
+      return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetVolumeRange(FLOAT *, FLOAT *, FLOAT *) override {
+      return E_NOTIMPL;
+    }
+  };
+
   class fake_device_t final: public IMMDevice {
   public:
     fake_device_t(std::wstring id, std::wstring friendly_name):
@@ -111,7 +211,14 @@ namespace {
       return 1;
     }
 
-    HRESULT STDMETHODCALLTYPE Activate(REFIID, DWORD, PROPVARIANT *, void **) override {  // NOSONAR(cpp:S5008): required by the Windows COM interface
+    fake_volume_t volume;
+
+    HRESULT STDMETHODCALLTYPE Activate(REFIID iid, DWORD, PROPVARIANT *, void **object) override {
+      if (iid == __uuidof(IAudioEndpointVolume)) {
+        *object = &volume;
+        volume.AddRef();
+        return S_OK;
+      }  // NOSONAR(cpp:S5008): required by the Windows COM interface
       return E_NOTIMPL;
     }
 
@@ -122,6 +229,12 @@ namespace {
     }
 
     HRESULT STDMETHODCALLTYPE GetId(LPWSTR *device_id) override {
+      ++get_id_calls;
+      if (get_id_failures > 0) {
+        --get_id_failures;
+        return E_FAIL;
+      }
+
       const auto byte_count = (id.size() + 1) * sizeof(wchar_t);
       *device_id = static_cast<wchar_t *>(CoTaskMemAlloc(byte_count));
       if (!*device_id) {
@@ -133,6 +246,7 @@ namespace {
     }
 
     HRESULT STDMETHODCALLTYPE GetState(DWORD *device_state) override {
+      ++get_state_calls;
       if (FAILED(state_status)) {
         return state_status;
       }
@@ -145,6 +259,9 @@ namespace {
     fake_property_store_t properties;
     HRESULT state_status = S_OK;
     DWORD state = DEVICE_STATE_ACTIVE;
+    int get_state_calls = 0;
+    int get_id_calls = 0;
+    int get_id_failures = 0;
   };
 
   class fake_device_collection_t final: public IMMDeviceCollection {
@@ -214,10 +331,23 @@ namespace {
       return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE GetDefaultAudioEndpoint(EDataFlow, ERole, IMMDevice **resolved_device) override {
+    HRESULT STDMETHODCALLTYPE GetDefaultAudioEndpoint(EDataFlow flow, ERole role, IMMDevice **resolved_device) override {
       ++get_default_device_calls;
-      device.AddRef();
-      *resolved_device = &device;
+      EXPECT_EQ(flow, eRender);
+      EXPECT_EQ(role, eConsole);
+      if (default_lookup_failures > 0) {
+        --default_lookup_failures;
+        return E_FAIL;
+      }
+      if (!default_endpoint) {
+        return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+      }
+
+      default_endpoint->AddRef();
+      *resolved_device = default_endpoint;
+      if (on_default_lookup) {
+        on_default_lookup();
+      }
       return S_OK;
     }
 
@@ -236,21 +366,61 @@ namespace {
       return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE RegisterEndpointNotificationCallback(IMMNotificationClient *) override {
+    HRESULT STDMETHODCALLTYPE RegisterEndpointNotificationCallback(IMMNotificationClient *callback) override {
+      notifications = callback;
       return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE UnregisterEndpointNotificationCallback(IMMNotificationClient *) override {
+      notifications = nullptr;
       return S_OK;
     }
 
     fake_device_t device;
     fake_device_collection_t collection;
+    IMMDevice *default_endpoint = &device;
+    IMMNotificationClient *notifications = nullptr;
+    std::function<void()> on_default_lookup;
     HRESULT enumeration_status = S_OK;
     HRESULT get_device_status = S_OK;
     int get_device_calls = 0;
     int get_default_device_calls = 0;
+    int default_lookup_failures = 0;
     std::wstring last_requested_id;
+  };
+
+  /** @brief Simulate packet reads and WASAPI invalidation without opening audio hardware. */
+  class fake_audio_capture_t final: public IAudioCaptureClient {
+  public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **object) override {  // NOSONAR(cpp:S5008): required by the Windows COM interface
+      *object = nullptr;
+      return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+      return 1;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+      return 1;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetBuffer(BYTE **, UINT32 *, DWORD *, UINT64 *, UINT64 *) override {
+      return buffer_status;
+    }
+
+    HRESULT STDMETHODCALLTYPE ReleaseBuffer(UINT32) override {
+      return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetNextPacketSize(UINT32 *frames) override {
+      *frames = packet_size;
+      return packet_status;
+    }
+
+    UINT32 packet_size = 0;  ///< Frames reported in the next packet.
+    HRESULT packet_status = S_OK;  ///< Status returned by GetNextPacketSize.
+    HRESULT buffer_status = E_NOTIMPL;  ///< Status returned by GetBuffer.
   };
 }  // namespace
 
@@ -550,43 +720,246 @@ TEST(WindowsAudioTest, RejectsUnavailableResolvedEndpoints) {
   EXPECT_FALSE(platf::audio::tests::sink_device_available("virtual-Stereoendpoint-id", &inactive_enumerator));
 }
 
-TEST(WindowsAudioTest, DefaultFollowingCaptureReinitializesAfterRenderEndpointChange) {
-  int callback_count = 0;
-
-  EXPECT_EQ(
-    platf::audio::tests::simulate_default_device_change(true, true, true, callback_count),
-    platf::capture_e::reinit
-  );
-  EXPECT_EQ(callback_count, 1);
+TEST(WindowsAudioTest, DefaultCaptureIgnoresNotificationsForOtherRolesAndFlows) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_audio_capture_t capture;
+  const auto result = platf::audio::tests::sample_with_endpoint_notifications(&enumerator, nullptr, &capture, [](auto &notifications) {
+    notifications.OnDefaultDeviceChanged(eRender, eCommunications, L"other-id");
+    notifications.OnDefaultDeviceChanged(eRender, eMultimedia, L"other-id");
+    notifications.OnDefaultDeviceChanged(eCapture, eConsole, L"other-id");
+  });
+  EXPECT_EQ(result, platf::capture_e::timeout);
+  EXPECT_EQ(enumerator.get_default_device_calls, 1);
 }
 
-TEST(WindowsAudioTest, PinnedCaptureContinuesAfterRenderEndpointChange) {
-  int callback_count = 0;
-
-  EXPECT_EQ(
-    platf::audio::tests::simulate_default_device_change(false, true, true, callback_count),
-    platf::capture_e::timeout
-  );
-  EXPECT_EQ(callback_count, 1);
+TEST(WindowsAudioTest, DefaultCaptureIgnoresDuplicateAndSupersededNotifications) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_device_t same_endpoint {L"endpoint-id", {}};
+  fake_audio_capture_t capture;
+  const auto result = platf::audio::tests::sample_with_endpoint_notifications(&enumerator, nullptr, &capture, [&](auto &notifications) {
+    enumerator.default_endpoint = &same_endpoint;
+    notifications.OnDefaultDeviceChanged(eRender, eConsole, L"endpoint-id");
+    notifications.OnDefaultDeviceChanged(eRender, eConsole, L"other-id");
+  });
+  EXPECT_EQ(result, platf::capture_e::timeout);
+  EXPECT_EQ(enumerator.get_default_device_calls, 2);
 }
 
-TEST(WindowsAudioTest, CaptureEndpointChangeDoesNotTriggerRenderCallback) {
-  int callback_count = 0;
-
-  EXPECT_EQ(
-    platf::audio::tests::simulate_default_device_change(false, true, false, callback_count),
-    platf::capture_e::timeout
-  );
-  EXPECT_EQ(callback_count, 0);
+TEST(WindowsAudioTest, DefaultCaptureReinitializesWhenTheConsoleEndpointChanges) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_device_t new_endpoint {L"new-id", {}};
+  fake_audio_capture_t capture;
+  const auto result = platf::audio::tests::sample_with_endpoint_notifications(&enumerator, nullptr, &capture, [&](auto &notifications) {
+    enumerator.default_endpoint = &new_endpoint;
+    notifications.OnDefaultDeviceChanged(eRender, eConsole, L"new-id");
+  });
+  EXPECT_EQ(result, platf::capture_e::reinit);
 }
 
-TEST(WindowsAudioTest, DefaultChangeWithoutCallbackStillReinitializes) {
-  int callback_count = 0;
+TEST(WindowsAudioTest, DefaultCaptureKeepsTheNotificationReceivedWhileSelectingAnEndpoint) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_device_t new_endpoint {L"new-id", {}};
+  fake_audio_capture_t capture;
+  enumerator.on_default_lookup = [&] {
+    if (enumerator.get_default_device_calls == 1) {
+      enumerator.default_endpoint = &new_endpoint;
+      ASSERT_NE(enumerator.notifications, nullptr);
+      enumerator.notifications->OnDefaultDeviceChanged(eRender, eConsole, L"new-id");
+    }
+  };
+  EXPECT_EQ(platf::audio::tests::sample_with_endpoint_notifications(&enumerator, nullptr, &capture), platf::capture_e::reinit);
+  EXPECT_EQ(enumerator.get_default_device_calls, 2);
+}
 
-  EXPECT_EQ(
-    platf::audio::tests::simulate_default_device_change(true, false, true, callback_count),
-    platf::capture_e::reinit
-  );
-  EXPECT_EQ(callback_count, 0);
+TEST(WindowsAudioTest, DefaultCaptureRetriesFailedDefaultLookupsWithoutANewNotification) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_device_t new_endpoint {L"new-id", {}};
+  enumerator.on_default_lookup = [&] {
+    if (enumerator.get_default_device_calls == 1) {
+      enumerator.default_endpoint = &new_endpoint;
+      enumerator.default_lookup_failures = 7;
+      ASSERT_NE(enumerator.notifications, nullptr);
+      enumerator.notifications->OnDefaultDeviceChanged(eRender, eConsole, L"new-id");
+    }
+  };
+
+  const std::vector times {0ms, 49ms, 50ms, 149ms, 150ms, 350ms, 750ms, 1550ms, 2550ms, 3549ms, 3550ms, 5000ms};
+  std::vector<bool> expected(times.size(), false);
+  expected[10] = true;
+  EXPECT_EQ(platf::audio::tests::check_default_endpoint_changes(&enumerator, times), expected);
+  EXPECT_EQ(enumerator.get_default_device_calls, 9);
+}
+
+TEST(WindowsAudioTest, DefaultCaptureRetriesReadingTheCapturedEndpointIdWithoutANewNotification) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_device_t new_endpoint {L"new-id", {}};
+  enumerator.device.get_id_failures = 2;
+  enumerator.on_default_lookup = [&] {
+    if (enumerator.get_default_device_calls == 1) {
+      enumerator.default_endpoint = &new_endpoint;
+      ASSERT_NE(enumerator.notifications, nullptr);
+      enumerator.notifications->OnDefaultDeviceChanged(eRender, eConsole, L"new-id");
+    }
+  };
+
+  const std::vector<bool> expected {false, false, true, false};
+  EXPECT_EQ(platf::audio::tests::check_default_endpoint_changes(&enumerator, {0ms, 49ms, 50ms, 500ms}), expected);
+  EXPECT_EQ(enumerator.device.get_id_calls, 3);
+  EXPECT_EQ(enumerator.get_default_device_calls, 3);
+}
+
+TEST(WindowsAudioTest, DefaultCaptureStopsRetryingOnceTheDefaultIdMatches) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_device_t same_endpoint {L"endpoint-id", {}};
+  same_endpoint.get_id_failures = 1;
+  enumerator.on_default_lookup = [&] {
+    if (enumerator.get_default_device_calls == 1) {
+      enumerator.default_endpoint = &same_endpoint;
+      ASSERT_NE(enumerator.notifications, nullptr);
+      enumerator.notifications->OnDefaultDeviceChanged(eRender, eConsole, L"endpoint-id");
+    }
+  };
+
+  const std::vector<bool> expected {false, false, false, false};
+  EXPECT_EQ(platf::audio::tests::check_default_endpoint_changes(&enumerator, {0ms, 49ms, 50ms, 500ms}), expected);
+  EXPECT_EQ(same_endpoint.get_id_calls, 2);
+  EXPECT_EQ(enumerator.get_default_device_calls, 3);
+}
+
+TEST(WindowsAudioTest, DefaultCaptureReinitializesWhenNoDefaultEndpointRemains) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_audio_capture_t capture;
+  const auto result = platf::audio::tests::sample_with_endpoint_notifications(&enumerator, nullptr, &capture, [&](auto &notifications) {
+    enumerator.default_endpoint = nullptr;
+    notifications.OnDefaultDeviceChanged(eRender, eConsole, nullptr);
+  });
+  EXPECT_EQ(result, platf::capture_e::reinit);
+}
+
+TEST(WindowsAudioTest, PinnedCaptureKeepsItsEndpointWhenTheDefaultDisappears) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_audio_capture_t capture;
+  const auto result = platf::audio::tests::sample_with_endpoint_notifications(&enumerator, &enumerator.device, &capture, [&](auto &notifications) {
+    enumerator.default_endpoint = nullptr;
+    notifications.OnDefaultDeviceChanged(eRender, eConsole, nullptr);
+  });
+  EXPECT_EQ(result, platf::capture_e::timeout);
+  EXPECT_EQ(enumerator.get_default_device_calls, 0);
+}
+
+TEST(WindowsAudioTest, VirtualCaptureRespectsUserDefaultSwitch) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_device_t new_endpoint {L"new-id", {}};
+  fake_audio_capture_t capture;
+  const auto result = platf::audio::tests::sample_with_endpoint_notifications(&enumerator, &enumerator.device, &capture, [&](auto &notifications) {
+    enumerator.default_endpoint = &new_endpoint;
+    notifications.OnDefaultDeviceChanged(eRender, eConsole, L"new-id");
+  });
+  EXPECT_EQ(result, platf::capture_e::timeout);
+  EXPECT_EQ(enumerator.get_default_device_calls, 0);
+}
+
+TEST(WindowsAudioTest, ExitMuteOnlyWritesWhenRequestedAndTargetsCurrentDefault) {
+  fake_device_enumerator_t enumerator {L"former-default"};
+  fake_device_t current {L"current-default", {}};
+  enumerator.default_endpoint = &current;
+  for (BOOL prior : {FALSE, TRUE}) {
+    current.volume.muted = prior;
+    ASSERT_TRUE(platf::audio::tests::finish_test_capture(&enumerator, false));
+    EXPECT_EQ(current.volume.muted, prior);
+    EXPECT_EQ(current.volume.writes, 0U);
+  }
+  current.volume.muted = FALSE;
+  ASSERT_TRUE(platf::audio::tests::finish_test_capture(&enumerator, true));
+  EXPECT_TRUE(current.volume.muted);
+  EXPECT_EQ(current.volume.writes, 1U);
+  EXPECT_EQ(enumerator.device.volume.writes, 0U);
+}
+
+TEST(WindowsAudioTest, ExitRestoresDistinctRolesAndKeepsUserSwitch) {
+  std::array<std::wstring, 3> devices {L"speakers", L"headphones", L"headset"};
+  platf::audio::default_routes_t<3> routes;
+  auto read = [&](auto role) {
+    return devices[role];
+  };
+  auto write = [&](auto role, const auto &id) {
+    devices[role] = id;
+    return true;
+  };
+  ASSERT_TRUE(routes.assign(L"virtual", read, write));
+  devices[1] = L"new device";
+  EXPECT_TRUE(routes.restore(read, write));
+  EXPECT_EQ(devices, (std::array<std::wstring, 3> {L"speakers", L"new device", L"headset"}));
+}
+
+TEST(WindowsAudioTest, FailedAssignmentOnlyRestoresOwnedRolesAndRetriesMissingOutput) {
+  std::array<std::wstring, 3> devices {L"speaker", L"headset", L"virtual"};
+  platf::audio::default_routes_t<3> routes;
+  auto read = [&](auto role) {
+    return devices[role];
+  };
+  bool available = true;
+  auto write = [&](auto role, const auto &id) {
+    EXPECT_NE(role, 2U);
+    if (!available || role == 1) {
+      return false;
+    }
+    devices[role] = id;
+    return true;
+  };
+  ASSERT_FALSE(routes.assign(L"virtual", read, write));
+  available = false;
+  EXPECT_FALSE(routes.restore(read, write));
+  devices[0].clear();
+  EXPECT_FALSE(routes.restore(read, write));
+  devices[0] = L"virtual";
+  available = true;
+  EXPECT_TRUE(routes.restore(read, write));
+  EXPECT_EQ(devices[0], L"speaker");
+}
+
+TEST(WindowsAudioTest, UnrelatedEndpointRemovalKeepsCaptureRunning) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_audio_capture_t capture;
+  const auto result = platf::audio::tests::sample_with_endpoint_notifications(&enumerator, &enumerator.device, &capture, [](auto &notifications) {
+    notifications.OnDeviceRemoved(L"other-id");
+  });
+  EXPECT_EQ(result, platf::capture_e::timeout);
+  EXPECT_EQ(enumerator.device.get_state_calls, 1);
+}
+
+TEST(WindowsAudioTest, PinnedCaptureReinitializesWhenItsEndpointIsRemoved) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_audio_capture_t capture;
+  const auto result = platf::audio::tests::sample_with_endpoint_notifications(&enumerator, &enumerator.device, &capture, [&](auto &notifications) {
+    enumerator.device.state_status = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    notifications.OnDeviceRemoved(L"endpoint-id");
+  });
+  EXPECT_EQ(result, platf::capture_e::reinit);
+}
+
+TEST(WindowsAudioTest, PinnedCaptureReinitializesWhenItsEndpointIsDeactivated) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_audio_capture_t capture;
+  const auto result = platf::audio::tests::sample_with_endpoint_notifications(&enumerator, &enumerator.device, &capture, [&](auto &notifications) {
+    enumerator.device.state = DEVICE_STATE_UNPLUGGED;
+    notifications.OnDeviceStateChanged(L"endpoint-id", DEVICE_STATE_UNPLUGGED);
+  });
+  EXPECT_EQ(result, platf::capture_e::reinit);
+}
+
+TEST(WindowsAudioTest, WasapiInvalidationWithoutAnAudioSignalStillReinitializes) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_audio_capture_t capture;
+  capture.packet_status = AUDCLNT_E_DEVICE_INVALIDATED;
+  EXPECT_EQ(platf::audio::tests::sample_with_endpoint_notifications(&enumerator, &enumerator.device, &capture), platf::capture_e::reinit);
+}
+
+TEST(WindowsAudioTest, WasapiInvalidationWhileReadingAPacketStillReinitializes) {
+  fake_device_enumerator_t enumerator {L"endpoint-id"};
+  fake_audio_capture_t capture;
+  capture.packet_size = 1;
+  capture.buffer_status = AUDCLNT_E_DEVICE_INVALIDATED;
+  EXPECT_EQ(platf::audio::tests::sample_with_endpoint_notifications(&enumerator, &enumerator.device, &capture), platf::capture_e::reinit);
 }
 #endif

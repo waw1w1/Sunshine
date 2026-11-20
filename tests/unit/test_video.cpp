@@ -30,6 +30,35 @@ extern "C" {
 
 using namespace std::literals;
 
+TEST(VideoCaptureSelection, ReselectsAfterVirtualDisplayRemoval) {
+  std::vector<std::string> names {"virtual"};
+  int index = -1;
+  video::update_capture_targets(names, index, {}, "physical");
+  ASSERT_EQ(names, (std::vector<std::string> {"physical"}));
+  EXPECT_EQ(index, 0);
+  video::update_capture_targets(names, index, {"other", "physical"}, "physical");
+  ASSERT_EQ(index, 1);
+  video::update_capture_targets(names, index, {}, "other");
+  ASSERT_EQ(index, 1);
+  EXPECT_EQ(names.at(index), "physical");
+  video::update_capture_targets(names, index, {"other"}, "physical");
+  ASSERT_EQ(index, 0);
+  EXPECT_EQ(names.at(index), "other");
+}
+
+TEST(VideoCaptureSelection, UsesSurvivingPhysicalDisplayUntilConfiguredOutputReturns) {
+  std::vector<std::string> names {"virtual"};
+  int index = 0;
+  // An unplugged configured display has no active GDI name.
+  video::update_capture_targets(names, index, {"survivor"}, {});
+  ASSERT_EQ(names.at(index), "survivor");
+
+  // Super Screen's full recovery signal resets the previous selection.
+  index = -1;
+  video::update_capture_targets(names, index, {"survivor", "configured"}, "configured");
+  EXPECT_EQ(names.at(index), "configured");
+}
+
 /**
  * @brief Packet replacement rules retain the original non-owning byte views.
  */
@@ -631,6 +660,19 @@ TEST_F(FrameTimestampQueueTest, SkipsMissingTimestamps) {
 
   EXPECT_EQ(std::nullopt, video::match_frame_timestamp(queue, 1));
   EXPECT_EQ(ts(2), video::match_frame_timestamp(queue, 2));
+}
+
+TEST_F(FrameTimestampQueueTest, MatchesFreshnessAlongsideCaptureTimestamp) {
+  video::remember_frame_timestamp(queue, 1, ts(1), false);
+  video::remember_frame_timestamp(queue, 2, ts(2), true);
+
+  bool fresh_capture = true;
+  EXPECT_EQ(ts(1), video::match_frame_timestamp(queue, 1, &fresh_capture));
+  EXPECT_FALSE(fresh_capture);
+  EXPECT_EQ(ts(2), video::match_frame_timestamp(queue, 2, &fresh_capture));
+  EXPECT_TRUE(fresh_capture);
+  EXPECT_EQ(std::nullopt, video::match_frame_timestamp(queue, 3, &fresh_capture));
+  EXPECT_FALSE(fresh_capture);
 }
 
 TEST_F(FrameTimestampQueueTest, EvictsOldestBeyondCap) {

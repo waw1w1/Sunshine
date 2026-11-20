@@ -5,6 +5,9 @@
 find_program(DOTNET_EXECUTABLE dotnet HINTS "C:/Program Files/dotnet")
 
 if(NOT DOTNET_EXECUTABLE)
+    if(SUNSHINE_PACKAGE_SUPER_SCREEN)
+        message(FATAL_ERROR "The Super Screen installer requires .NET for WiX 4.")
+    endif()
     message(WARNING "Dotnet executable not found, skipping WiX packaging.")
     return()
 endif()
@@ -19,41 +22,23 @@ set(WIX_BUILD_DIRECTORY "${CPACK_PACKAGE_DIRECTORY}/_CPack_Packages/win64/WIX")
 set(WIX_TOOL_PATH "${CMAKE_BINARY_DIR}/.wix")
 file(MAKE_DIRECTORY ${WIX_TOOL_PATH})
 
-# Install WiX locally using dotnet
-execute_process(
-        COMMAND ${DOTNET_EXECUTABLE} tool install --tool-path ${WIX_TOOL_PATH} wix --version ${WIX_VERSION}
-        ERROR_VARIABLE WIX_INSTALL_OUTPUT
-        RESULT_VARIABLE WIX_INSTALL_RESULT
-)
-
-if(NOT WIX_INSTALL_RESULT EQUAL 0)
-    message(FATAL_ERROR "Failed to install WiX tools locally.
-     WiX packaging may not work correctly, error: ${WIX_INSTALL_OUTPUT}")
+if(NOT EXISTS "${WIX_TOOL_PATH}/.store/wix/${WIX_VERSION}" OR NOT EXISTS "${WIX_TOOL_PATH}/wix.exe")
+    execute_process(COMMAND "${DOTNET_EXECUTABLE}" tool install
+                    --tool-path "${WIX_TOOL_PATH}" wix --version "${WIX_VERSION}"
+            COMMAND_ERROR_IS_FATAL ANY)
 endif()
 
-# Install WiX UI Extension
-execute_process(
-        COMMAND "${WIX_TOOL_PATH}/wix" extension add WixToolset.UI.wixext/${WIX_UI_VERSION}
-        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        ERROR_VARIABLE WIX_UI_INSTALL_OUTPUT
-        RESULT_VARIABLE WIX_UI_INSTALL_RESULT
-)
-
-if(NOT WIX_UI_INSTALL_RESULT EQUAL 0)
-    message(FATAL_ERROR "Failed to install WiX UI extension, error: ${WIX_UI_INSTALL_OUTPUT}")
+# Keep repeated configurations independent of NuGet once the pinned extensions are present.
+set(_wix_extensions WixToolset.UI.wixext WixToolset.Util.wixext)
+if(SUNSHINE_PACKAGE_SUPER_SCREEN)
+    list(APPEND _wix_extensions WixToolset.Bal.wixext)
 endif()
-
-# Install WiX Util Extension
-execute_process(
-        COMMAND "${WIX_TOOL_PATH}/wix" extension add WixToolset.Util.wixext/${WIX_UI_VERSION}
-        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        ERROR_VARIABLE WIX_UTIL_INSTALL_OUTPUT
-        RESULT_VARIABLE WIX_UTIL_INSTALL_RESULT
-)
-
-if(NOT WIX_UTIL_INSTALL_RESULT EQUAL 0)
-    message(FATAL_ERROR "Failed to install WiX Util extension, error: ${WIX_UTIL_INSTALL_OUTPUT}")
-endif()
+foreach(_extension IN LISTS _wix_extensions)
+    if(NOT EXISTS "${WIX_TOOL_PATH}/extensions/${_extension}/${WIX_UI_VERSION}/wixext4/${_extension}.dll")
+        execute_process(COMMAND "${WIX_TOOL_PATH}/wix" extension add "${_extension}/${WIX_UI_VERSION}"
+                WORKING_DIRECTORY "${CMAKE_BINARY_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+endforeach()
 
 # Set WiX-specific variables
 set(CPACK_WIX_ROOT "${WIX_TOOL_PATH}")
@@ -79,6 +64,14 @@ message(STATUS "cpack package directory: ${CPACK_PACKAGE_DIRECTORY}")
 # copy custom wxs files to the build directory
 file(COPY "${CMAKE_CURRENT_LIST_DIR}/wix_resources/"
         DESTINATION "${WIX_BUILD_PARENT_DIRECTORY}/")
+set(SUNSHINE_WIX_INSTALL_AFTER InstallFiles)
+set(SUNSHINE_WIX_DRIVER_ACTIONS "")
+if(SUNSHINE_PACKAGE_SUPER_SCREEN)
+    set(SUNSHINE_WIX_INSTALL_AFTER MttInstall)
+    set(SUNSHINE_WIX_DRIVER_ACTIONS "<?include super-screen.wxi?>")
+endif()
+configure_file("${CMAKE_CURRENT_LIST_DIR}/wix_resources/sunshine-installer.wxs"
+        "${WIX_BUILD_PARENT_DIRECTORY}/sunshine-installer.wxs" @ONLY)
 
 set(CPACK_WIX_EXTRA_SOURCES
         "${WIX_BUILD_PARENT_DIRECTORY}/sunshine-installer.wxs"

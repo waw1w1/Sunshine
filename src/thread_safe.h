@@ -7,8 +7,10 @@
 // standard includes
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -404,6 +406,15 @@ namespace safe {
     };
 
     /**
+     * @brief Result of enqueuing with ownership of items removed due to a full queue.
+     */
+    struct eviction_result_t {
+      bool accepted = false;  ///< Whether the new item was enqueued.
+      std::vector<T> evicted;  ///< Items cleared by the drop_oldest policy, in queue order.
+      std::chrono::steady_clock::time_point evicted_at;  ///< Time the nonempty eviction occurred.
+    };
+
+    /**
      * @brief Construct a bounded blocking queue.
      *
      * @param max_elements Maximum number of elements that may be queued.
@@ -423,22 +434,27 @@ namespace safe {
      */
     template<class... Args>
     bool raise(Args &&...args) {
-      std::lock_guard ul {_lock};
+      return raise_impl([](auto &) {
+      },
+                        std::forward<Args>(args)...);
+    }
 
-      if (!_continue) {
-        return false;
-      }
-
-      if (_queue.size() >= _max_elements) {
-        if (_overflow_policy == overflow_policy_e::reject) {
-          return false;
+    /**
+     * @brief Enqueue a value and transfer any items cleared by overflow to the caller.
+     * @param args Arguments forwarded to the new queue item.
+     * @return Acceptance and items evicted by this call, available after the queue unlocks.
+     */
+    template<class... Args>
+    eviction_result_t raise_with_evictions(Args &&...args) {
+      eviction_result_t result {};
+      result.accepted = raise_impl([&result](auto &queued) {
+        if (!queued.empty()) {
+          result.evicted.assign(std::make_move_iterator(queued.begin()), std::make_move_iterator(queued.end()));
+          result.evicted_at = std::chrono::steady_clock::now();
         }
-        _queue.clear();
-      }
-
-      _queue.emplace_back(std::forward<Args>(args)...);
-      _cv.notify_all();
-      return true;
+      },
+                                   std::forward<Args>(args)...);
+      return result;
     }
 
     /**
@@ -532,6 +548,33 @@ namespace safe {
     }
 
   private:
+    /**
+     * @brief Enqueue a value under the queue lock and optionally preserve evicted items.
+     * @param on_overflow Action to apply to the queued items just before clearing them.
+     * @param args Arguments forwarded to the new queue item.
+     * @return Whether the queue accepted the new item.
+     */
+    template<class OnOverflow, class... Args>
+    bool raise_impl(OnOverflow &&on_overflow, Args &&...args) {
+      std::lock_guard ul {_lock};
+
+      if (!_continue) {
+        return false;
+      }
+
+      if (_queue.size() >= _max_elements) {
+        if (_overflow_policy == overflow_policy_e::reject) {
+          return false;
+        }
+        on_overflow(_queue);
+        _queue.clear();
+      }
+
+      _queue.emplace_back(std::forward<Args>(args)...);
+      _cv.notify_all();
+      return true;
+    }
+
     bool _continue {true};
     std::uint32_t _max_elements;
 

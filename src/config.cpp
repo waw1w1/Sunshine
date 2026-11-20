@@ -882,7 +882,6 @@ namespace config {
     "ipv4",  // Address family
     {},  // Bind address
     platf::appdata().string() + "/sunshine.log",  // log file
-    false,  // notify_pre_releases
     true,  // system_tray
     {},  // prep commands
     {},  // csrf_allowed_origins
@@ -1652,10 +1651,12 @@ namespace config {
 
   /**
    * @brief Apply parsed configuration entries to the global runtime configuration.
+   * @details The retired pre-release notification setting is ignored for compatibility with older configurations.
    *
    * @param vars Parsed configuration entries; consumed keys are erased.
    */
   void apply_config(config_map_t &&vars) {
+    vars.erase("notify_pre_releases");
     log_config_settings(vars, true);
 
     int_f(vars, "qp", video.qp);
@@ -1923,7 +1924,6 @@ namespace config {
     bool_f(vars, "high_resolution_scrolling", input.high_resolution_scrolling);
     bool_f(vars, "native_pen_touch", input.native_pen_touch);
 
-    bool_f(vars, "notify_pre_releases", sunshine.notify_pre_releases);
     bool_f(vars, "system_tray", sunshine.system_tray);
 
     int port = sunshine.port;

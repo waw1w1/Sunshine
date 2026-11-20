@@ -195,6 +195,27 @@ TEST_F(ConfigPersistenceTest, SelectsAllDriversOnlyForLicensedUsersWithoutAPrefe
   EXPECT_EQ(file_handler::read_file(config_file().string().c_str()), "gamepad_driver = all\n");
 }
 
+/**
+ * @brief Verify retired pre-release notifications are ignored while active settings still apply.
+ */
+TEST_F(ConfigPersistenceTest, IgnoresRetiredPreReleaseNotificationOption) {
+  const auto original_sunshine = config::sunshine;
+  const auto original_modified_settings = config::modified_config_settings;
+  const auto restore_config = util::fail_guard([&]() {
+    config::sunshine = original_sunshine;
+    config::modified_config_settings = original_modified_settings;
+  });
+  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
+  config::sunshine.system_tray = true;
+
+  config::apply_config_for_test("notify_pre_releases = enabled\nsystem_tray = disabled\n");
+
+  EXPECT_FALSE(config::modified_config_settings.contains("notify_pre_releases"sv));
+  EXPECT_FALSE(config::sunshine.system_tray);
+}
+
 TEST_F(ConfigPersistenceTest, AcceptsAllGamepadProfilesAcrossRepeatedConfigurationChanges) {
   const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
   ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);

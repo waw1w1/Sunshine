@@ -59,6 +59,7 @@
 #include "platform/permissions.h"
 #include "process.h"
 #include "rtsp.h"
+#include "stream_diagnostics.h"
 #include "system_tray.h"
 #include "utility.h"
 #include "uuid.h"
@@ -1811,6 +1812,25 @@ namespace confighttp {
     response->write(SimpleWeb::StatusCode::success_ok, content, headers);
   }
 
+  void getStreamDiagnostics(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    const bool download = request->path.ends_with("/export");
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Content-Type", "application/json"},
+      {"Cache-Control", "no-store"},
+      {"X-Frame-Options", "DENY"},
+      {"Content-Security-Policy", "frame-ancestors 'none';"},
+      {"X-Content-Type-Options", "nosniff"},
+    };
+    if (download) {
+      headers.emplace("Content-Disposition", "attachment; filename=\"sunshine-stream-diagnostics.json\"");
+    }
+    const auto snapshot = download ? stream::diagnostics::snapshot(0) : stream::diagnostics::snapshot();
+    response->write(SimpleWeb::StatusCode::success_ok, snapshot.dump(), headers);
+  }
+
   /**
    * @brief Update existing credentials.
    * @param response The HTTP response object.
@@ -2598,6 +2618,7 @@ namespace confighttp {
     server.resource["^/api/pin$"]["GET"] = getPendingPairings;
     server.resource["^/api/pin$"]["POST"] = savePin;
     server.resource["^/api/logs$"]["GET"] = getLogs;
+    server.resource["^/api/stream-diagnostics(/export)?$"]["GET"] = getStreamDiagnostics;
     server.resource["^/api/reset-display-device-persistence$"]["POST"] = resetDisplayDevicePersistence;
     server.resource["^/api/reset-portal-token$"]["POST"] = resetPortalToken;
     server.resource["^/api/restart$"]["POST"] = restart;

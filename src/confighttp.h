@@ -175,6 +175,15 @@ namespace confighttp {
   void getVirtualInputStatus(const resp_https_t &response, const req_https_t &request);
 
   /**
+   * @brief Return recent stream timing windows, or download all retained windows on the export route.
+   * @param response HTTPS response receiving the diagnostics JSON.
+   * @param request Web UI request requiring administrator authentication.
+   * @api_examples{/api/stream-diagnostics|:| GET|:| null}
+   * @api_examples{/api/stream-diagnostics/export|:| GET|:| null}
+   */
+  void getStreamDiagnostics(const resp_https_t &response, const req_https_t &request);
+
+  /**
    * @brief Return the host's permission statuses to the Web UI.
    *
    * @param response HTTPS response receiving the status JSON.

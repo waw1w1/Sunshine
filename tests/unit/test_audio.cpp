@@ -6,6 +6,11 @@
 // test includes
 #include "../tests_common.h"
 
+// standard includes
+#include <chrono>
+#include <functional>
+#include <vector>
+
 // local includes
 #include <src/audio.h>
 #include <src/rtsp.h>
@@ -13,9 +18,71 @@
 
 namespace audio {
   void encodeThread(std::shared_ptr<safe::queue_t<std::vector<float>>> samples, config_t config, stream::session_t *channel_data);
-}
+
+  namespace tests {
+    bool reopen_audio_capture(const std::function<bool()> &open, const std::function<bool(std::chrono::milliseconds)> &wait);
+  }
+}  // namespace audio
 
 using namespace audio;
+
+TEST(AudioExitTest, LastEstablishedCaptureControlsExitRegardlessOfEarlierPreference) {
+  for (const bool last_mutes : {false, true}) {
+    audio_ctx_t ctx {};
+    ctx.capture_opened();
+    ctx.capture_opened();
+    EXPECT_FALSE(ctx.capture_closed(!last_mutes));
+    EXPECT_FALSE(ctx.mute_on_exit);
+    EXPECT_TRUE(ctx.capture_closed(last_mutes));
+    EXPECT_EQ(ctx.mute_on_exit, last_mutes);
+    EXPECT_EQ(ctx.active_captures, 0U);
+  }
+}
+
+TEST(AudioRecoveryTest, ReopensImmediatelyWhenTheInputIsReady) {
+  int opens = 0;
+  EXPECT_TRUE(audio::tests::reopen_audio_capture([&] {
+    ++opens;
+    return true;
+  },
+                                                 [](auto) {
+                                                   ADD_FAILURE() << "Successful capture open waited before returning";
+                                                   return true;
+                                                 }));
+  EXPECT_EQ(opens, 1);
+}
+
+TEST(AudioRecoveryTest, BacksOffUntilTheInputIsReady) {
+  int opens = 0;
+  std::vector<std::chrono::milliseconds> delays;
+  EXPECT_TRUE(audio::tests::reopen_audio_capture([&] {
+    return ++opens == 8;
+  },
+                                                 [&](auto delay) {
+                                                   delays.push_back(delay);
+                                                   return false;
+                                                 }));
+  EXPECT_EQ(opens, 8);
+#ifdef _WIN32
+  const std::vector expected {50ms, 100ms, 200ms, 400ms, 800ms, 1000ms, 1000ms};
+#else
+  const std::vector expected(7, 5000ms);
+#endif
+  EXPECT_EQ(delays, expected);
+}
+
+TEST(AudioRecoveryTest, ShutdownCancelsTheNextAttempt) {
+  int opens = 0;
+  EXPECT_FALSE(audio::tests::reopen_audio_capture([&] {
+    ++opens;
+    return false;
+  },
+                                                  [](auto delay) {
+                                                    EXPECT_GT(delay, 0ms);
+                                                    return true;
+                                                  }));
+  EXPECT_EQ(opens, 1);
+}
 
 TEST(AudioLayoutTest, CustomMappingRemainsContiguousAndUsesAllEightChannels) {
   const stream_params_t params {8, 6, 2, {0, 1, 4, 5, 2, 3, 6, 7}};

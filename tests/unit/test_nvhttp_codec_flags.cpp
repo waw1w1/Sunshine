@@ -50,6 +50,7 @@ protected:
    * @brief Save the global probe state.
    */
   void SetUp() override {
+    published_ = video::advertised_codec_modes.load();
     hevc_mode_ = video::active_hevc_mode;
     av1_mode_ = video::active_av1_mode;
     yuv444_ = video::last_encoder_probe_supported_yuv444_for_codec;
@@ -61,6 +62,7 @@ protected:
    * @brief Restore the global probe state.
    */
   void TearDown() override {
+    video::advertised_codec_modes.store(published_);
     video::active_hevc_mode = hevc_mode_;
     video::active_av1_mode = av1_mode_;
     video::last_encoder_probe_supported_yuv444_for_codec = yuv444_;
@@ -69,6 +71,7 @@ protected:
   }
 
 private:
+  std::uint32_t published_ {};  ///< Advertised flags before this test.
   int hevc_mode_ = 0;  ///< Saved HEVC mode.
   int av1_mode_ = 0;  ///< Saved AV1 mode.
   std::array<bool, 3> yuv444_ {};  ///< Saved 8-bit 4:4:4 results.
@@ -105,9 +108,23 @@ TEST_F(CodecProbeAdvertisementTest, Probed8Bit444Without10Bit444AdvertisesOnly8B
   constexpr std::uint32_t expected = SCM_H264 | SCM_H264_HIGH8_444 |
                                      SCM_HEVC | SCM_HEVC_MAIN10 | SCM_HEVC_REXT8_444 |
                                      SCM_AV1_MAIN8 | SCM_AV1_MAIN10 | SCM_AV1_HIGH8_444;
+  video::publish_codec_mode_flags();
   const auto flags = nvhttp::get_codec_mode_flags();
   EXPECT_EQ(expected, flags);
   EXPECT_EQ(0u, flags & (SCM_HEVC_REXT10_444 | SCM_AV1_HIGH10_444));
+}
+
+TEST_F(CodecProbeAdvertisementTest, FailedReprobeRetainsLastGoodMain10UntilSuccessfulDowngrade) {
+  video::active_hevc_mode = 3;
+  video::last_encoder_probe_supported_dynamic_range_for_codec[1] = true;
+  video::publish_codec_mode_flags();
+  const auto previous = nvhttp::get_codec_mode_flags();
+  ASSERT_NE(0u, previous & SCM_HEVC_MAIN10);
+  video::reset_encoder_probe_results();
+  video::active_hevc_mode = video::active_av1_mode = 0;
+  EXPECT_EQ(previous, nvhttp::get_codec_mode_flags());
+  video::publish_codec_mode_flags();
+  EXPECT_EQ(static_cast<std::uint32_t>(SCM_H264), nvhttp::get_codec_mode_flags());
 }
 
 TEST_P(CodecModeFlagsTest, AdvertisesOnlyProbedAndConfiguredModes) {
@@ -124,6 +141,7 @@ TEST_P(CodecModeFlagsTest, AdvertisesOnlyProbedAndConfiguredModes) {
   video::last_encoder_probe_supported_dynamic_range_for_codec[index] = c.dynamic_range;
   video::last_encoder_probe_supported_dynamic_range_yuv444_for_codec[index] = c.dynamic_range_yuv444;
 
+  video::publish_codec_mode_flags();
   const auto mask = c.codec == hevc ? HEVC_MASK : AV1_MASK;
   EXPECT_EQ(c.expected, nvhttp::get_codec_mode_flags() & mask);
 }

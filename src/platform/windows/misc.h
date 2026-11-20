@@ -6,7 +6,9 @@
 
 // standard includes
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <ratio>
 #include <string>
 #include <string_view>
 
@@ -46,13 +48,47 @@ namespace platf {
   int64_t qpc_counter();
 
   /**
-   * @brief Convert the difference between two QPC readings to nanoseconds.
+   * @brief Map the raw QPC timestamp of a DDX frame onto the steady clock.
    *
-   * @param performance_counter1 Newer performance-counter reading.
-   * @param performance_counter2 Older performance-counter reading.
-   * @return Duration represented by the difference between two QPC values.
+   * @param frame_counter Raw QPC ticks reported by Desktop Duplication.
+   * @return Frame timestamp on the steady clock.
    */
-  std::chrono::nanoseconds qpc_time_difference(int64_t performance_counter1, int64_t performance_counter2);
+  std::chrono::steady_clock::time_point ddx_frame_timestamp(int64_t frame_counter);
+
+  /**
+   * @brief Map a DDX timestamp using a sampled pair of steady-clock and QPC readings.
+   *
+   * @param frame_counter Raw QPC ticks reported by Desktop Duplication.
+   * @param reference_time Steady-clock time at the reference sample.
+   * @param reference_counter Raw QPC ticks at the reference sample.
+   * @param frequency QPC ticks per second.
+   * @return Frame timestamp on the steady clock, or the reference time for an invalid frequency.
+   */
+  std::chrono::steady_clock::time_point ddx_frame_timestamp(int64_t frame_counter, std::chrono::steady_clock::time_point reference_time, int64_t reference_counter, int64_t frequency);
+
+  /**
+   * @brief Windows Graphics Capture system-relative time expressed in 100 ns units.
+   */
+  using wgc_system_relative_time_t = std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>;
+
+  /**
+   * @brief Map the system-relative timestamp of a WGC frame onto the steady clock.
+   *
+   * @param frame_time SystemRelativeTime from the captured frame.
+   * @return Frame timestamp on the steady clock.
+   */
+  std::chrono::steady_clock::time_point wgc_frame_timestamp(wgc_system_relative_time_t frame_time);
+
+  /**
+   * @brief Map a WGC timestamp using a sampled pair of steady-clock and QPC readings.
+   *
+   * @param frame_time SystemRelativeTime from the captured frame.
+   * @param reference_time Steady-clock time at the reference sample.
+   * @param reference_counter Raw QPC ticks at the reference sample.
+   * @param frequency QPC ticks per second.
+   * @return Frame timestamp on the steady clock, or the reference time for an invalid frequency.
+   */
+  std::chrono::steady_clock::time_point wgc_frame_timestamp(wgc_system_relative_time_t frame_time, std::chrono::steady_clock::time_point reference_time, int64_t reference_counter, int64_t frequency);
 
   /**
    * @brief Get file version information from a Windows executable or driver file.

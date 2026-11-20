@@ -254,29 +254,6 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
-### notify_pre_releases
-
-<table>
-    <tr>
-        <td>Description</td>
-        <td colspan="2">
-            Whether to be notified of new pre-release versions of Sunshine.
-        </td>
-    </tr>
-    <tr>
-        <td>Default</td>
-        <td colspan="2">@code{}
-            disabled
-            @endcode</td>
-    </tr>
-    <tr>
-        <td>Example</td>
-        <td colspan="2">@code{}
-            notify_pre_releases = disabled
-            @endcode</td>
-    </tr>
-</table>
-
 ### system_tray
 
 <table>
@@ -939,6 +916,14 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+On Windows, clients can detect support for exit muting through
+`SunshineAudioExitVersion=1` in `/serverinfo` when Sunshine manages playback and streams audio.
+On each `/launch` or `/resume`, `muteHostAudioOnExit=1` mutes the current default playback
+endpoint after Sunshine restores the render roles it switched. Omitting the parameter or sending
+`0` preserves the endpoint's mute state. If sessions overlap, the last session with an open audio
+capture determines the exit preference. Changing a default role during capture preserves the new
+selection. The in-stream host playback option remains `localAudioPlayMode`.
+
 ### external_audio
 
 <table>
@@ -1502,7 +1487,8 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            The maximum bitrate (in Kbps) that Sunshine will encode the stream at. If set to 0, it will always use the bitrate requested by Moonlight.
+            The maximum video bitrate target in Kbps, including for native NVIDIA NVENC. A value of 0 uses the negotiated
+            video bitrate. Audio, packet headers and error correction add to the bandwidth used on the network.
         </td>
     </tr>
     <tr>
@@ -2358,7 +2344,9 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
             them. Enable this if the stream looks washed out or its highlights are blown out while the display is in SDR
             mode and the desktop is captured in FP16 format (the log shows `Desktop format [DXGI_FORMAT_R16G16B16A16_FLOAT]`).
             Leave this disabled otherwise, because it darkens the stream when the FP16 capture is linear scRGB.
-            This option has no effect when the display is in HDR mode.
+            When a Windows GPU captures an HDR display in FP16 for an SDR stream, Sunshine automatically maps the
+            highlights into the SDR range using the display's SDR white level. It uses 200 nits if Windows cannot
+            report that level. HDR streams keep their PQ transfer function. This option applies only to SDR displays.
             @note{Applies to Windows only.}
         </td>
     </tr>

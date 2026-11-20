@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 // local includes
 #include "crypto.h"
@@ -81,6 +82,8 @@ namespace rtsp_stream {
     std::string av_ping_payload;  ///< AV ping payload.
     uint32_t control_connect_data;  ///< Client-provided token used when connecting the control channel.
 
+    bool super_screen_launch = false;  ///< Display configuration was supplied by an exclusive super screen launch.
+    bool mute_host_audio_on_exit {};  ///< Mute the restored Windows playback endpoint when this is the final audio session.
     bool host_audio;  ///< Whether host audio should be played locally.
     std::string unique_id;  ///< Moonlight client unique identifier for this launch request.
     int width;  ///< Frame or display width in pixels.
@@ -105,8 +108,9 @@ namespace rtsp_stream {
    * @brief Queue a launch session until the RTSP client connects.
    *
    * @param launch_session Session state prepared by the GameStream launch handler.
+   * @return Whether RTSP accepted the launch slot.
    */
-  void launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
 
   /**
    * @brief Clear state for the specified launch session.
@@ -115,13 +119,19 @@ namespace rtsp_stream {
   void launch_session_clear(uint32_t launch_session_id);
 
   /**
-   * @brief Get the number of active sessions.
+   * @brief Finish tearing down stopped sessions and get the number still active.
    * @return Count of active sessions.
    */
   int session_count();
 
   /**
-   * @brief Terminates all running streaming sessions.
+   * @brief Check which display preparation a launch would need without waiting for teardown.
+   * @return Active session count, or no value while an old stream is cleaning up.
+   */
+  std::optional<int> session_count_for_launch();
+
+  /**
+   * @brief Terminate all streaming sessions before GameStream cancellation cleans up the app and ordinary display configuration.
    */
   void terminate_sessions();
   /**

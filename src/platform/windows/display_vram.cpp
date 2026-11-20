@@ -129,39 +129,98 @@ namespace platf::dxgi {
   blob_t convert_yuv420_packed_uv_type0_ps_hlsl;  ///< Convert yuv420 packed uv type0 ps hlsl.
   blob_t convert_yuv420_packed_uv_type0_ps_linear_hlsl;  ///< Convert yuv420 packed uv type0 ps linear hlsl.
   blob_t convert_yuv420_packed_uv_type0_ps_perceptual_quantizer_hlsl;  ///< Convert yuv420 packed uv type0 ps perceptual quantizer hlsl.
+  blob_t convert_yuv420_packed_uv_type0_ps_tone_mapped_hlsl;  ///< Convert HDR scRGB to SDR 4:2:0 chroma.
   blob_t convert_yuv420_packed_uv_type0_vs_hlsl;  ///< Convert yuv420 packed uv type0 vs hlsl.
   blob_t convert_yuv420_packed_uv_type0s_ps_hlsl;  ///< Convert yuv420 packed uv type0s ps hlsl.
   blob_t convert_yuv420_packed_uv_type0s_ps_linear_hlsl;  ///< Convert yuv420 packed uv type0s ps linear hlsl.
   blob_t convert_yuv420_packed_uv_type0s_ps_perceptual_quantizer_hlsl;  ///< Convert yuv420 packed uv type0s ps perceptual quantizer hlsl.
+  blob_t convert_yuv420_packed_uv_type0s_ps_tone_mapped_hlsl;  ///< Convert HDR scRGB to downscaled SDR 4:2:0 chroma.
   blob_t convert_yuv420_packed_uv_type0s_vs_hlsl;  ///< Convert yuv420 packed uv type0s vs hlsl.
   blob_t convert_yuv420_planar_y_ps_hlsl;  ///< Convert yuv420 planar y ps hlsl.
   blob_t convert_yuv420_planar_y_ps_linear_hlsl;  ///< Convert yuv420 planar y ps linear hlsl.
   blob_t convert_yuv420_planar_y_ps_perceptual_quantizer_hlsl;  ///< Convert yuv420 planar y ps perceptual quantizer hlsl.
+  blob_t convert_yuv420_planar_y_ps_tone_mapped_hlsl;  ///< Convert HDR scRGB to SDR 4:2:0 luma.
   blob_t convert_yuv420_planar_y_vs_hlsl;  ///< Convert yuv420 planar y vs hlsl.
   blob_t convert_yuv444_packed_ayuv_ps_hlsl;  ///< Convert YUV444 packed ayuv ps hlsl.
   blob_t convert_yuv444_packed_ayuv_ps_linear_hlsl;  ///< Convert YUV444 packed ayuv ps linear hlsl.
+  blob_t convert_yuv444_packed_ayuv_ps_tone_mapped_hlsl;  ///< Convert HDR scRGB to 8-bit SDR AYUV.
   blob_t convert_yuv444_packed_vs_hlsl;  ///< Convert YUV444 packed vs hlsl.
   blob_t convert_yuv444_planar_ps_hlsl;  ///< Convert YUV444 planar ps hlsl.
   blob_t convert_yuv444_planar_ps_linear_hlsl;  ///< Convert YUV444 planar ps linear hlsl.
   blob_t convert_yuv444_planar_ps_perceptual_quantizer_hlsl;  ///< Convert YUV444 planar ps perceptual quantizer hlsl.
+  blob_t convert_yuv444_planar_ps_tone_mapped_hlsl;  ///< Convert HDR scRGB to 10-bit planar SDR YUV444.
   blob_t convert_yuv444_packed_y410_ps_hlsl;  ///< Convert YUV444 packed y410 ps hlsl.
   blob_t convert_yuv444_packed_y410_ps_linear_hlsl;  ///< Convert YUV444 packed y410 ps linear hlsl.
   blob_t convert_yuv444_packed_y410_ps_perceptual_quantizer_hlsl;  ///< Convert YUV444 packed y410 ps perceptual quantizer hlsl.
+  blob_t convert_yuv444_packed_y410_ps_tone_mapped_hlsl;  ///< Convert HDR scRGB to 10-bit packed SDR Y410.
   blob_t convert_yuv444_planar_vs_hlsl;  ///< Convert YUV444 planar vs hlsl.
   blob_t cursor_ps_hlsl;  ///< Cursor ps hlsl.
   blob_t cursor_ps_normalize_white_hlsl;  ///< Cursor ps normalize white hlsl.
   blob_t cursor_vs_hlsl;  ///< Cursor vs hlsl.
 
-  fp16_transfer_e select_fp16_transfer(DXGI_FORMAT format, bool hdr, bool gamma_encoded_sdr) {
+  fp16_transfer_e select_fp16_transfer(DXGI_FORMAT format, bool display_hdr, bool stream_hdr, bool gamma_encoded_sdr) {
     using enum fp16_transfer_e;
 
-    if (hdr) {
-      // NV12 and AYUV have no PQ shaders, so HDR captures fall back to the linear shaders
+    if (stream_hdr) {
+      // PQ streams negotiate a 10-bit surface.
       const bool has_pq_shaders = format == DXGI_FORMAT_P010 || format == DXGI_FORMAT_R16_UINT || format == DXGI_FORMAT_Y410;
       return has_pq_shaders ? perceptual_quantizer : linear;
     }
 
+    if (display_hdr) {
+      return tone_mapped;
+    }
+
     return gamma_encoded_sdr ? gamma_encoded : linear;
+  }
+
+  float query_sdr_white_scrgb(std::wstring_view device_name, const sdr_white_display_api_t &api) {
+    constexpr float fallback = 200.0f / 80.0f;
+    if (device_name.empty()) {
+      return fallback;
+    }
+
+    UINT32 path_count {}, mode_count {};
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+      if (api.sizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) {
+        return fallback;
+      }
+      paths.resize(path_count);
+      modes.resize(mode_count);
+      const auto status = api.query(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr);
+      if (status == ERROR_INSUFFICIENT_BUFFER) {
+        continue;
+      }
+      if (status != ERROR_SUCCESS) {
+        return fallback;
+      }
+      for (const auto &path : std::span(paths).first(path_count)) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source {};
+        source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source), path.sourceInfo.adapterId, path.sourceInfo.id};
+        if (api.info(&source.header) == ERROR_SUCCESS && std::wstring_view(source.viewGdiDeviceName) == device_name) {
+          DISPLAYCONFIG_SDR_WHITE_LEVEL white {};
+          white.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(white), path.targetInfo.adapterId, path.targetInfo.id};
+          if (api.info(&white.header) == ERROR_SUCCESS && white.SDRWhiteLevel > 0) {
+            // Windows reports thousandths of the 80-nit scRGB reference white.
+            return white.SDRWhiteLevel / 1000.0f;
+          }
+        }
+      }
+      break;
+    }
+    return fallback;
+  }
+
+  /**
+   * @brief Read the SDR white level for the selected DXGI output.
+   * @param output DXGI output used for capture.
+   * @return SDR white in scRGB units.
+   */
+  float get_sdr_white_scrgb(IDXGIOutput *output) {
+    DXGI_OUTPUT_DESC desc {};
+    return query_sdr_white_scrgb(SUCCEEDED(output->GetDesc(&desc)) ? std::wstring_view(desc.DeviceName) : std::wstring_view {});
   }
 
   /**
@@ -429,12 +488,13 @@ namespace platf::dxgi {
   /**
    * @brief Compile an HLSL shader from source text.
    *
-   * @param file Optional stdio file handle connected to the child process.
+   * @param file Path to the shader source file.
    * @param entrypoint Function entry point to resolve from the library.
    * @param shader_model Shader model.
+   * @param macros Optional preprocessor definitions for the shader variant.
    * @return Compiled shader blob, or an empty blob when compilation fails.
    */
-  blob_t compile_shader(LPCSTR file, LPCSTR entrypoint, LPCSTR shader_model) {
+  blob_t compile_shader(LPCSTR file, LPCSTR entrypoint, LPCSTR shader_model, const D3D_SHADER_MACRO *macros = nullptr) {
     blob_t::pointer msg_p = nullptr;
     blob_t::pointer compiled_p;
 
@@ -445,7 +505,7 @@ namespace platf::dxgi {
 #endif
 
     auto wFile = utf_utils::from_utf8(file);
-    auto status = D3DCompileFromFile(wFile.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entrypoint, shader_model, flags, 0, &compiled_p, &msg_p);
+    auto status = D3DCompileFromFile(wFile.c_str(), macros, D3D_COMPILE_STANDARD_FILE_INCLUDE, entrypoint, shader_model, flags, 0, &compiled_p, &msg_p);
 
     if (msg_p) {
       BOOST_LOG(warning) << std::string_view {(const char *) msg_p->GetBufferPointer(), msg_p->GetBufferSize() - 1};
@@ -463,11 +523,13 @@ namespace platf::dxgi {
   /**
    * @brief Compile an HLSL pixel shader from source text.
    *
-   * @param file Optional stdio file handle connected to the child process.
+   * @param file Path to the shader source file.
+   * @param tone_map Whether to compile the HDR-to-SDR variant of a linear input shader.
    * @return Compiled pixel shader object, or an empty handle when compilation fails.
    */
-  blob_t compile_pixel_shader(LPCSTR file) {
-    return compile_shader(file, "main_ps", "ps_5_0");
+  blob_t compile_pixel_shader(LPCSTR file, bool tone_map = false) {
+    const D3D_SHADER_MACRO tone_map_defines[] {{"TONEMAP_HDR_TO_SDR", "1"}, {nullptr, nullptr}};
+    return compile_shader(file, "main_ps", "ps_5_0", tone_map ? tone_map_defines : nullptr);
   }
 
   /**
@@ -596,9 +658,10 @@ namespace platf::dxgi {
      * @param frame_texture Frame texture.
      * @param width Frame or display width in pixels.
      * @param height Frame or display height in pixels.
+     * @param colorspace Negotiated stream colorspace.
      * @return 0 when output resources are initialized; nonzero on D3D failure.
      */
-    int init_output(ID3D11Texture2D *frame_texture, int width, int height) {
+    int init_output(ID3D11Texture2D *frame_texture, int width, int height, const ::video::sunshine_colorspace_t &colorspace) {
       // The underlying frame pool owns the texture, so we must reference it for ourselves
       frame_texture->AddRef();
       output_texture.reset(frame_texture);
@@ -618,22 +681,34 @@ namespace platf::dxgi {
       BOOST_LOG(error) << "Failed to create pixel shader " << #x << ": " << util::log_hex(status); \
       return -1; \
     }
+  #define create_fp16_shader_helper(stem, pq_variant, destination) \
+    create_pixel_shader_helper(fp16_ps(stem##_ps_hlsl, stem##_ps_linear_hlsl, stem##_ps_##pq_variant##_hlsl, stem##_ps_tone_mapped_hlsl), destination)
 #endif
 
       const bool downscaling = display->width > width || display->height > height;
 
-      const auto fp16_transfer = select_fp16_transfer(format, display->is_hdr(), config::video.fp16_sdr_gamma_encoded);
+      const auto fp16_transfer = select_fp16_transfer(format, display->hdr_sdr_white_scrgb.has_value(), ::video::colorspace_is_hdr(colorspace), config::video.fp16_sdr_gamma_encoded);
       if (fp16_transfer == fp16_transfer_e::gamma_encoded) {
         BOOST_LOG(info) << "Treating FP16 SDR capture as gamma-encoded (fp16_sdr_gamma_encoded)"sv;
+      } else if (fp16_transfer == fp16_transfer_e::tone_mapped) {
+        const auto white_scrgb = *display->hdr_sdr_white_scrgb;
+        const std::array<float, 4> tone_map_params {1.0f / white_scrgb, colorspace.colorspace == ::video::colorspace_e::bt2020sdr ? 1.0f : 0.0f};
+        auto buffer = make_buffer(device.get(), tone_map_params);
+        if (!buffer) {
+          return -1;
+        }
+        device_ctx->PSSetConstantBuffers(1, 1, &buffer);
+        BOOST_LOG(info) << "Tone mapping HDR FP16 capture to SDR (desktop SDR white: "sv << white_scrgb * 80.0f << " nits)"sv;
       }
 
-      // Formats without PQ shaders pass their linear shader as perceptual_quantizer, which is never selected for them
-      auto fp16_ps = [fp16_transfer](blob_t &gamma_encoded, blob_t &linear, blob_t &perceptual_quantizer) -> blob_t & {
+      auto fp16_ps = [fp16_transfer](blob_t &gamma_encoded, blob_t &linear, blob_t &perceptual_quantizer, blob_t &tone_mapped) -> blob_t & {
         switch (fp16_transfer) {
           case fp16_transfer_e::gamma_encoded:
             return gamma_encoded;
           case fp16_transfer_e::perceptual_quantizer:
             return perceptual_quantizer;
+          case fp16_transfer_e::tone_mapped:
+            return tone_mapped;
           default:
             return linear;
         }
@@ -644,15 +719,15 @@ namespace platf::dxgi {
           // Semi-planar 8-bit YUV 4:2:0
           create_vertex_shader_helper(convert_yuv420_planar_y_vs_hlsl, convert_Y_or_YUV_vs);
           create_pixel_shader_helper(convert_yuv420_planar_y_ps_hlsl, convert_Y_or_YUV_ps);
-          create_pixel_shader_helper(fp16_ps(convert_yuv420_planar_y_ps_hlsl, convert_yuv420_planar_y_ps_linear_hlsl, convert_yuv420_planar_y_ps_linear_hlsl), convert_Y_or_YUV_fp16_ps);
+          create_fp16_shader_helper(convert_yuv420_planar_y, linear, convert_Y_or_YUV_fp16_ps);
           if (downscaling) {
             create_vertex_shader_helper(convert_yuv420_packed_uv_type0s_vs_hlsl, convert_UV_vs);
             create_pixel_shader_helper(convert_yuv420_packed_uv_type0s_ps_hlsl, convert_UV_ps);
-            create_pixel_shader_helper(fp16_ps(convert_yuv420_packed_uv_type0s_ps_hlsl, convert_yuv420_packed_uv_type0s_ps_linear_hlsl, convert_yuv420_packed_uv_type0s_ps_linear_hlsl), convert_UV_fp16_ps);
+            create_fp16_shader_helper(convert_yuv420_packed_uv_type0s, linear, convert_UV_fp16_ps);
           } else {
             create_vertex_shader_helper(convert_yuv420_packed_uv_type0_vs_hlsl, convert_UV_vs);
             create_pixel_shader_helper(convert_yuv420_packed_uv_type0_ps_hlsl, convert_UV_ps);
-            create_pixel_shader_helper(fp16_ps(convert_yuv420_packed_uv_type0_ps_hlsl, convert_yuv420_packed_uv_type0_ps_linear_hlsl, convert_yuv420_packed_uv_type0_ps_linear_hlsl), convert_UV_fp16_ps);
+            create_fp16_shader_helper(convert_yuv420_packed_uv_type0, linear, convert_UV_fp16_ps);
           }
           break;
 
@@ -660,15 +735,15 @@ namespace platf::dxgi {
           // Semi-planar 16-bit YUV 4:2:0, 10 most significant bits store the value
           create_vertex_shader_helper(convert_yuv420_planar_y_vs_hlsl, convert_Y_or_YUV_vs);
           create_pixel_shader_helper(convert_yuv420_planar_y_ps_hlsl, convert_Y_or_YUV_ps);
-          create_pixel_shader_helper(fp16_ps(convert_yuv420_planar_y_ps_hlsl, convert_yuv420_planar_y_ps_linear_hlsl, convert_yuv420_planar_y_ps_perceptual_quantizer_hlsl), convert_Y_or_YUV_fp16_ps);
+          create_fp16_shader_helper(convert_yuv420_planar_y, perceptual_quantizer, convert_Y_or_YUV_fp16_ps);
           if (downscaling) {
             create_vertex_shader_helper(convert_yuv420_packed_uv_type0s_vs_hlsl, convert_UV_vs);
             create_pixel_shader_helper(convert_yuv420_packed_uv_type0s_ps_hlsl, convert_UV_ps);
-            create_pixel_shader_helper(fp16_ps(convert_yuv420_packed_uv_type0s_ps_hlsl, convert_yuv420_packed_uv_type0s_ps_linear_hlsl, convert_yuv420_packed_uv_type0s_ps_perceptual_quantizer_hlsl), convert_UV_fp16_ps);
+            create_fp16_shader_helper(convert_yuv420_packed_uv_type0s, perceptual_quantizer, convert_UV_fp16_ps);
           } else {
             create_vertex_shader_helper(convert_yuv420_packed_uv_type0_vs_hlsl, convert_UV_vs);
             create_pixel_shader_helper(convert_yuv420_packed_uv_type0_ps_hlsl, convert_UV_ps);
-            create_pixel_shader_helper(fp16_ps(convert_yuv420_packed_uv_type0_ps_hlsl, convert_yuv420_packed_uv_type0_ps_linear_hlsl, convert_yuv420_packed_uv_type0_ps_perceptual_quantizer_hlsl), convert_UV_fp16_ps);
+            create_fp16_shader_helper(convert_yuv420_packed_uv_type0, perceptual_quantizer, convert_UV_fp16_ps);
           }
           break;
 
@@ -676,21 +751,21 @@ namespace platf::dxgi {
           // Planar 16-bit YUV 4:4:4, 10 most significant bits store the value
           create_vertex_shader_helper(convert_yuv444_planar_vs_hlsl, convert_Y_or_YUV_vs);
           create_pixel_shader_helper(convert_yuv444_planar_ps_hlsl, convert_Y_or_YUV_ps);
-          create_pixel_shader_helper(fp16_ps(convert_yuv444_planar_ps_hlsl, convert_yuv444_planar_ps_linear_hlsl, convert_yuv444_planar_ps_perceptual_quantizer_hlsl), convert_Y_or_YUV_fp16_ps);
+          create_fp16_shader_helper(convert_yuv444_planar, perceptual_quantizer, convert_Y_or_YUV_fp16_ps);
           break;
 
         case DXGI_FORMAT_AYUV:
           // Packed 8-bit YUV 4:4:4
           create_vertex_shader_helper(convert_yuv444_packed_vs_hlsl, convert_Y_or_YUV_vs);
           create_pixel_shader_helper(convert_yuv444_packed_ayuv_ps_hlsl, convert_Y_or_YUV_ps);
-          create_pixel_shader_helper(fp16_ps(convert_yuv444_packed_ayuv_ps_hlsl, convert_yuv444_packed_ayuv_ps_linear_hlsl, convert_yuv444_packed_ayuv_ps_linear_hlsl), convert_Y_or_YUV_fp16_ps);
+          create_fp16_shader_helper(convert_yuv444_packed_ayuv, linear, convert_Y_or_YUV_fp16_ps);
           break;
 
         case DXGI_FORMAT_Y410:
           // Packed 10-bit YUV 4:4:4
           create_vertex_shader_helper(convert_yuv444_packed_vs_hlsl, convert_Y_or_YUV_vs);
           create_pixel_shader_helper(convert_yuv444_packed_y410_ps_hlsl, convert_Y_or_YUV_ps);
-          create_pixel_shader_helper(fp16_ps(convert_yuv444_packed_y410_ps_hlsl, convert_yuv444_packed_y410_ps_linear_hlsl, convert_yuv444_packed_y410_ps_perceptual_quantizer_hlsl), convert_Y_or_YUV_fp16_ps);
+          create_fp16_shader_helper(convert_yuv444_packed_y410, perceptual_quantizer, convert_Y_or_YUV_fp16_ps);
           break;
 
         default:
@@ -700,6 +775,7 @@ namespace platf::dxgi {
 
 #undef create_vertex_shader_helper
 #undef create_pixel_shader_helper
+#undef create_fp16_shader_helper
 
       auto out_width = width;
       auto out_height = height;
@@ -834,7 +910,7 @@ namespace platf::dxgi {
      * @param pix_fmt Sunshine pixel format to convert or allocate for.
      * @return 0 on success; nonzero or negative platform status on failure.
      */
-    int init(std::shared_ptr<platf::display_t> capture_display, adapter_t::pointer adapter_p, pix_fmt_e pix_fmt) {
+    int init(std::shared_ptr<display_vram_t> capture_display, adapter_t::pointer adapter_p, pix_fmt_e pix_fmt) {
       switch (pix_fmt) {
         using enum pix_fmt_e;
         case nv12:
@@ -916,11 +992,7 @@ namespace platf::dxgi {
       device_ctx->VSSetConstantBuffers(3, 1, &color_matrix);
       device_ctx->PSSetConstantBuffers(0, 1, &color_matrix);
 
-      this->display = std::dynamic_pointer_cast<display_base_t>(capture_display);
-      if (!this->display) {
-        return -1;
-      }
-      capture_display = nullptr;
+      this->display = std::move(capture_display);
 
       blend_disable = make_blend(device.get(), false, false);
       if (!blend_disable) {
@@ -1084,7 +1156,7 @@ namespace platf::dxgi {
     // amongst multiple hwdevice_t objects (and therefore multiple ID3D11Devices).
     std::map<uint32_t, encoder_img_ctx_t> img_ctx_map;  ///< Encoder resources cached by captured image ID.
 
-    std::shared_ptr<display_base_t> display;  ///< Display capture backend that supplies source textures.
+    std::shared_ptr<display_vram_t> display;  ///< Display capture backend that supplies source textures.
 
     vs_t convert_Y_or_YUV_vs;  ///< Convert y or YUV vs.
     ps_t convert_Y_or_YUV_ps;  ///< Convert y or YUV ps.
@@ -1120,7 +1192,7 @@ namespace platf::dxgi {
      * @param pix_fmt Sunshine pixel format to convert or allocate for.
      * @return 0 on success; nonzero or negative platform status on failure.
      */
-    int init(std::shared_ptr<platf::display_t> display, adapter_t::pointer adapter_p, pix_fmt_e pix_fmt) {
+    int init(std::shared_ptr<display_vram_t> display, adapter_t::pointer adapter_p, pix_fmt_e pix_fmt) {
       int result = base.init(display, adapter_p, pix_fmt);
       d3d11_device = base.device.get();
       hardware = d3d11_device != nullptr;
@@ -1228,7 +1300,7 @@ namespace platf::dxgi {
         frame_texture = (ID3D11Texture2D *) new_frame->data[0];
       }
 
-      return base.init_output(frame_texture, new_frame->width, new_frame->height);
+      return base.init_output(frame_texture, new_frame->width, new_frame->height, colorspace);
     }
 
   private:
@@ -1249,7 +1321,7 @@ namespace platf::dxgi {
      * @param pix_fmt Sunshine pixel format to convert or allocate for.
      * @return True when the D3D11 device resources are initialized.
      */
-    bool init_device(std::shared_ptr<platf::display_t> display, adapter_t::pointer adapter_p, pix_fmt_e pix_fmt) {
+    bool init_device(std::shared_ptr<display_vram_t> display, adapter_t::pointer adapter_p, pix_fmt_e pix_fmt) {
       if (base.init(display, adapter_p, pix_fmt)) {
         return false;
       }
@@ -1291,7 +1363,7 @@ namespace platf::dxgi {
       }
 
       base.apply_colorspace(encoder_colorspace);
-      return base.init_output(nvenc_d3d->get_input_texture(), client_config.width, client_config.height) == 0;
+      return base.init_output(nvenc_d3d->get_input_texture(), client_config.width, client_config.height, encoder_colorspace) == 0;
     }
 
     /**
@@ -1385,8 +1457,7 @@ namespace platf::dxgi {
 
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
     if (auto qpc_displayed = std::max(frame_info.LastPresentTime.QuadPart, frame_info.LastMouseUpdateTime.QuadPart)) {
-      // Translate QueryPerformanceCounter() value to steady_clock time point
-      frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), qpc_displayed);
+      frame_timestamp = ddx_frame_timestamp(qpc_displayed);
     }
 
     if (frame_info.PointerShapeBufferSize > 0) {
@@ -1662,11 +1733,12 @@ namespace platf::dxgi {
 
     auto blend_cursor = [&](img_d3d_t &d3d_img) {
       device_ctx->VSSetShader(cursor_vs.get(), nullptr, 0);
-      device_ctx->PSSetShader(cursor_ps.get(), nullptr, 0);
       device_ctx->OMSetRenderTargets(1, &d3d_img.capture_rt, nullptr);
 
       if (cursor_alpha.texture.get()) {
         // Perform an alpha blending operation
+        const bool use_sdr_white = cursor_ps_sdr_white && d3d_img.format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        device_ctx->PSSetShader(use_sdr_white ? cursor_ps_sdr_white.get() : cursor_ps.get(), nullptr, 0);
         device_ctx->OMSetBlendState(blend_alpha.get(), nullptr, 0xFFFFFFFFu);
 
         device_ctx->PSSetShaderResources(0, 1, &cursor_alpha.input_res);
@@ -1676,6 +1748,7 @@ namespace platf::dxgi {
 
       if (cursor_xor.texture.get()) {
         // Perform an invert blending without touching alpha values
+        device_ctx->PSSetShader(cursor_ps.get(), nullptr, 0);
         device_ctx->OMSetBlendState(blend_invert.get(), nullptr, 0x00FFFFFFu);
 
         device_ctx->PSSetShaderResources(0, 1, &cursor_xor.input_res);
@@ -1812,18 +1885,18 @@ namespace platf::dxgi {
       device_ctx->VSSetConstantBuffers(2, 1, &rotation);
     }
 
-    if (config.dynamicRange && is_hdr()) {
+    if (is_hdr()) {
+      hdr_sdr_white_scrgb = get_sdr_white_scrgb(output.get());
       // This shader will normalize scRGB white levels to a user-defined white level
-      status = device->CreatePixelShader(cursor_ps_normalize_white_hlsl->GetBufferPointer(), cursor_ps_normalize_white_hlsl->GetBufferSize(), nullptr, &cursor_ps);
+      auto &normalized_cursor = config.dynamicRange ? cursor_ps : cursor_ps_sdr_white;
+      status = device->CreatePixelShader(cursor_ps_normalize_white_hlsl->GetBufferPointer(), cursor_ps_normalize_white_hlsl->GetBufferSize(), nullptr, &normalized_cursor);
       if (status) {
         BOOST_LOG(error) << "Failed to create cursor blending (normalized white) pixel shader [0x"sv << util::hex(status).to_string_view() << ']';
         return -1;
       }
 
-      // Use a 300 nit target for the mouse cursor. We should really get
-      // the user's SDR white level in nits, but there is no API that
-      // provides that information to Win32 apps.
-      std::array<float, 16 / sizeof(float)> white_multiplier_data {300.0f / 80.f};  // aligned to 16-byte
+      // Match SDR desktop white before tone mapping. HDR streams retain the 300 nit target.
+      std::array<float, 4> white_multiplier_data {config.dynamicRange ? 300.0f / 80.0f : *hdr_sdr_white_scrgb};
       auto white_multiplier = make_buffer(device.get(), white_multiplier_data);
       if (!white_multiplier) {
         BOOST_LOG(warning) << "Failed to create cursor blending (normalized white) white multiplier constant buffer";
@@ -1831,7 +1904,8 @@ namespace platf::dxgi {
       }
 
       device_ctx->PSSetConstantBuffers(1, 1, &white_multiplier);
-    } else {
+    }
+    if (!cursor_ps) {
       status = device->CreatePixelShader(cursor_ps_hlsl->GetBufferPointer(), cursor_ps_hlsl->GetBufferSize(), nullptr, &cursor_ps);
       if (status) {
         BOOST_LOG(error) << "Failed to create cursor blending pixel shader [0x"sv << util::hex(status).to_string_view() << ']';
@@ -1859,14 +1933,13 @@ namespace platf::dxgi {
    */
   capture_e display_wgc_vram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {
     texture2d_t src;
-    uint64_t frame_qpc;
+    std::chrono::steady_clock::time_point frame_timestamp;
     dup.set_cursor_visible(cursor_visible);
-    auto capture_status = dup.next_frame(timeout, &src, frame_qpc);
+    auto capture_status = dup.next_frame(timeout, &src, frame_timestamp);
     if (capture_status != capture_e::ok) {
       return capture_status;
     }
 
-    auto frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), frame_qpc);
     D3D11_TEXTURE2D_DESC desc;
     src->GetDesc(&desc);
 
@@ -1915,11 +1988,15 @@ namespace platf::dxgi {
   }
 
   int display_wgc_vram_t::init(const ::video::config_t &config, const std::string &display_name) {
-    if (display_base_t::init(config, display_name) || dup.init(this, config)) {
+    if (display_base_t::init(config, display_name)) {
       return -1;
     }
 
-    return 0;
+    // Keep the HDR desktop in scRGB until the stream-specific shader applies PQ or tone mapping.
+    if (is_hdr()) {
+      hdr_sdr_white_scrgb = get_sdr_white_scrgb(output.get());
+    }
+    return dup.init(this, select_wgc_capture_format(config.dynamicRange != 0, hdr_sdr_white_scrgb.has_value()));
   }
 
   std::shared_ptr<platf::img_t> display_vram_t::alloc_img() {
@@ -2025,8 +2102,8 @@ namespace platf::dxgi {
   std::vector<DXGI_FORMAT> display_vram_t::get_supported_capture_formats() {
     return {
       // scRGB FP16 is the ideal format for Wide Color Gamut and Advanced Color
-      // displays (both SDR and HDR). This format uses linear gamma, so we will
-      // use a linear->PQ shader for HDR and a linear->sRGB shader for SDR.
+      // displays (both SDR and HDR). The encoder applies PQ for HDR streams and
+      // tone maps HDR desktops when sending them to SDR streams.
       DXGI_FORMAT_R16G16B16A16_FLOAT,
 
       // DXGI_FORMAT_R10G10B10A2_UNORM seems like it might give us frames already
@@ -2167,29 +2244,38 @@ namespace platf::dxgi {
   #define compile_pixel_shader_helper(x) \
     if (!(x##_hlsl = compile_pixel_shader(SUNSHINE_SHADERS_DIR "/" #x ".hlsl"))) \
       return -1;
+  #define compile_tone_mapped_shader_helper(x) \
+    if (!(x##_ps_tone_mapped_hlsl = compile_pixel_shader(SUNSHINE_SHADERS_DIR "/" #x "_ps_linear.hlsl", true))) \
+      return -1;
 #endif
 
     compile_pixel_shader_helper(convert_yuv420_packed_uv_type0_ps);
     compile_pixel_shader_helper(convert_yuv420_packed_uv_type0_ps_linear);
     compile_pixel_shader_helper(convert_yuv420_packed_uv_type0_ps_perceptual_quantizer);
+    compile_tone_mapped_shader_helper(convert_yuv420_packed_uv_type0);
     compile_vertex_shader_helper(convert_yuv420_packed_uv_type0_vs);
     compile_pixel_shader_helper(convert_yuv420_packed_uv_type0s_ps);
     compile_pixel_shader_helper(convert_yuv420_packed_uv_type0s_ps_linear);
     compile_pixel_shader_helper(convert_yuv420_packed_uv_type0s_ps_perceptual_quantizer);
+    compile_tone_mapped_shader_helper(convert_yuv420_packed_uv_type0s);
     compile_vertex_shader_helper(convert_yuv420_packed_uv_type0s_vs);
     compile_pixel_shader_helper(convert_yuv420_planar_y_ps);
     compile_pixel_shader_helper(convert_yuv420_planar_y_ps_linear);
     compile_pixel_shader_helper(convert_yuv420_planar_y_ps_perceptual_quantizer);
+    compile_tone_mapped_shader_helper(convert_yuv420_planar_y);
     compile_vertex_shader_helper(convert_yuv420_planar_y_vs);
     compile_pixel_shader_helper(convert_yuv444_packed_ayuv_ps);
     compile_pixel_shader_helper(convert_yuv444_packed_ayuv_ps_linear);
+    compile_tone_mapped_shader_helper(convert_yuv444_packed_ayuv);
     compile_vertex_shader_helper(convert_yuv444_packed_vs);
     compile_pixel_shader_helper(convert_yuv444_planar_ps);
     compile_pixel_shader_helper(convert_yuv444_planar_ps_linear);
     compile_pixel_shader_helper(convert_yuv444_planar_ps_perceptual_quantizer);
+    compile_tone_mapped_shader_helper(convert_yuv444_planar);
     compile_pixel_shader_helper(convert_yuv444_packed_y410_ps);
     compile_pixel_shader_helper(convert_yuv444_packed_y410_ps_linear);
     compile_pixel_shader_helper(convert_yuv444_packed_y410_ps_perceptual_quantizer);
+    compile_tone_mapped_shader_helper(convert_yuv444_packed_y410);
     compile_vertex_shader_helper(convert_yuv444_planar_vs);
     compile_pixel_shader_helper(cursor_ps);
     compile_pixel_shader_helper(cursor_ps_normalize_white);
@@ -2199,6 +2285,7 @@ namespace platf::dxgi {
 
 #undef compile_vertex_shader_helper
 #undef compile_pixel_shader_helper
+#undef compile_tone_mapped_shader_helper
 
     return 0;
   }

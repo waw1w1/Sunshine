@@ -13,12 +13,14 @@
 #endif
 
 // standard includes
+#include <algorithm>
 #include <array>
 #include <csignal>
 #include <filesystem>
 #include <format>
 #include <iomanip>
 #include <iterator>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <utility>
@@ -104,6 +106,48 @@ extern "C" {
 }
 
 namespace {
+
+  /**
+   * @brief Get the system-wide frequency of the Windows performance counter.
+   *
+   * @return QPC ticks per second, or zero if the frequency is unavailable.
+   */
+  int64_t qpc_frequency() {
+    static const auto frequency = []() -> int64_t {
+      LARGE_INTEGER value;
+      return QueryPerformanceFrequency(&value) ? value.QuadPart : 0;
+    }();
+    return frequency;
+  }
+
+  /**
+   * @brief Scale QPC ticks to nanoseconds with enough integer precision for the full counter range.
+   *
+   * @param ticks QPC reading or difference, widened before subtraction or scaling.
+   * @param frequency Positive QPC frequency in ticks per second.
+   * @return Nanosecond count rounded toward zero.
+   */
+  __int128_t qpc_ticks_to_nanoseconds(__int128_t ticks, int64_t frequency) {
+    return ticks * std::nano::den / frequency;
+  }
+
+  /** @brief Nanosecond duration wide enough to hold scaled QPC and WGC values. */
+  using wide_nanoseconds = std::chrono::duration<__int128_t, std::nano>;
+
+  /**
+   * @brief Add a signed offset and clamp the result to the steady clock's range.
+   *
+   * @param reference_time Steady-clock time at the reference sample.
+   * @param offset_ns Frame time offset in nanoseconds.
+   * @return Closest representable steady-clock timestamp.
+   */
+  std::chrono::steady_clock::time_point offset_steady_time(std::chrono::steady_clock::time_point reference_time, __int128_t offset_ns) {
+    using duration = std::chrono::steady_clock::duration;
+    using wide_duration = std::chrono::duration<__int128_t, duration::period>;
+    using limits = std::numeric_limits<duration::rep>;
+    const auto count = reference_time.time_since_epoch().count() + std::chrono::duration_cast<wide_duration>(wide_nanoseconds {offset_ns}).count();
+    return std::chrono::steady_clock::time_point {duration {static_cast<duration::rep>(std::clamp<__int128_t>(count, limits::min(), limits::max()))}};
+  }
 
   std::atomic used_nt_set_timer_resolution = false;
 
@@ -1793,20 +1837,37 @@ namespace platf {
     return 0;
   }
 
-  /**
-   * @brief Convert the difference between two QPC readings to nanoseconds.
-   */
-  std::chrono::nanoseconds qpc_time_difference(int64_t performance_counter1, int64_t performance_counter2) {
-    auto get_frequency = []() {
-      LARGE_INTEGER frequency;
-      frequency.QuadPart = 0;
-      QueryPerformanceFrequency(&frequency);
-      return frequency.QuadPart;
-    };
-    if (static const double frequency = get_frequency(); frequency) {
-      return std::chrono::nanoseconds((int64_t) ((performance_counter1 - performance_counter2) * frequency / std::nano::den));
+  std::chrono::steady_clock::time_point ddx_frame_timestamp(int64_t frame_counter) {
+    const auto frequency = qpc_frequency();
+    const auto reference_time = std::chrono::steady_clock::now();
+    return ddx_frame_timestamp(frame_counter, reference_time, qpc_counter(), frequency);
+  }
+
+  std::chrono::steady_clock::time_point ddx_frame_timestamp(int64_t frame_counter, std::chrono::steady_clock::time_point reference_time, int64_t reference_counter, int64_t frequency) {
+    if (frequency <= 0) {
+      return reference_time;
     }
-    return {};
+
+    const auto offset_ns = qpc_ticks_to_nanoseconds(static_cast<__int128_t>(frame_counter) - reference_counter, frequency);
+    return offset_steady_time(reference_time, offset_ns);
+  }
+
+  std::chrono::steady_clock::time_point wgc_frame_timestamp(wgc_system_relative_time_t frame_time) {
+    const auto frequency = qpc_frequency();
+    const auto reference_time = std::chrono::steady_clock::now();
+    return wgc_frame_timestamp(frame_time, reference_time, qpc_counter(), frequency);
+  }
+
+  std::chrono::steady_clock::time_point wgc_frame_timestamp(wgc_system_relative_time_t frame_time, std::chrono::steady_clock::time_point reference_time, int64_t reference_counter, int64_t frequency) {
+    if (frequency <= 0) {
+      return reference_time;
+    }
+
+    // SystemRelativeTime has the QPC origin, with a fixed 100 ns period. Keep the
+    // offset calculation wide so the absolute readings can exceed the nanosecond range.
+    const auto frame_ns = std::chrono::duration_cast<wide_nanoseconds>(frame_time).count();
+    const auto reference_qpc_ns = qpc_ticks_to_nanoseconds(reference_counter, frequency);
+    return offset_steady_time(reference_time, frame_ns - reference_qpc_ns);
   }
 
   std::string get_host_name() {

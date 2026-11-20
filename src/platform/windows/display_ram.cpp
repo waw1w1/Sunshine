@@ -263,8 +263,7 @@ namespace platf::dxgi {
 
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
     if (auto qpc_displayed = std::max(frame_info.LastPresentTime.QuadPart, frame_info.LastMouseUpdateTime.QuadPart)) {
-      // Translate QueryPerformanceCounter() value to steady_clock time point
-      frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), qpc_displayed);
+      frame_timestamp = ddx_frame_timestamp(qpc_displayed);
     }
 
     if (frame_info.PointerShapeBufferSize > 0) {

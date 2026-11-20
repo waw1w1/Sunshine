@@ -1,0 +1,29 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+  <Bundle Name="Sunshine Super Screen" Manufacturer="@SUNSHINE_PUBLISHER_NAME@"
+          Version="@PROJECT_VERSION_MAJOR@.@PROJECT_VERSION_MINOR@.@PROJECT_VERSION_PATCH@"
+          UpgradeCode="C5554C18-B465-427F-8C50-A37A09C8998C" Compressed="yes"
+          IconSourceFile="@CMAKE_SOURCE_DIR@/sunshine.ico">
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
+          LicenseUrl="https://github.com/LizardByte/Sunshine/blob/master/LICENSE" />
+    </BootstrapperApplication>
+    <Chain>
+      <!-- Burn stages the signed driver on the user's elevated desktop, before the MSI service takes over. -->
+      <ExePackage Id="StageDisplayDriver" SourceFile="@CMAKE_BINARY_DIR@/tools/sunshine-mtt-setup.exe"
+          PerMachine="yes" Vital="yes" DetectCondition="WixBundleInstalled"
+          InstallArguments='stage "[WixBundleExecutePackageCacheFolder]\driver"'
+          RepairArguments='stage "[WixBundleExecutePackageCacheFolder]\driver"'
+          UninstallArguments="rollback-install">
+        <CommandLine Condition="WixBundleUILevel &lt; 4" InstallArgument="--noninteractive"
+                     RepairArgument="--noninteractive" />
+        <Payload Name="driver\MttVDD.inf" SourceFile="@MTT_PAYLOAD_DIR@/MttVDD.inf" />
+        <Payload Name="driver\MttVDD.dll" SourceFile="@MTT_PAYLOAD_DIR@/MttVDD.dll" />
+        <Payload Name="driver\mttvdd.cat" SourceFile="@MTT_PAYLOAD_DIR@/mttvdd.cat" />
+        <Payload Name="driver\vdd_settings.xml" SourceFile="@MTT_PAYLOAD_DIR@/vdd_settings.xml" />
+        <Payload Name="driver\LICENSE.txt" SourceFile="@MTT_LICENSE@" />
+      </ExePackage>
+      <MsiPackage Id="Sunshine" SourceFile="@CPACK_PACKAGE_DIRECTORY@/Sunshine-SuperScreen.msi" Vital="yes" />
+    </Chain>
+  </Bundle>
+</Wix>

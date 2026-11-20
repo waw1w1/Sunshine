@@ -69,6 +69,7 @@ namespace audio {
       HOST_AUDIO,  ///< Host audio
       CUSTOM_SURROUND_PARAMS,  ///< Custom surround parameters
       CONTINUOUS_AUDIO,  ///< Continuous audio
+      MUTE_ON_EXIT,  ///< Mute host playback after releasing the last established audio stream.
       MAX_FLAGS  ///< Maximum number of flags
     };
 
@@ -86,7 +87,24 @@ namespace audio {
    */
   struct audio_ctx_t {
     // We want to change the sink for the first stream only
-    std::unique_ptr<std::atomic_bool> sink_flag;  ///< Tracks whether the capture sink was already switched.
+    std::mutex routing_mutex;  ///< Serializes the first capture open and final routing cleanup.
+    unsigned active_captures {};  ///< Number of successfully opened capture sessions.
+    bool mute_on_exit {};  ///< Teardown preference of the final established capture.
+    bool route_started {};  ///< A session has attempted to configure routing.
+
+    /** @brief Count a successfully opened microphone under the routing mutex. */
+    void capture_opened() {
+      ++active_captures;
+    }
+
+    /** @brief Remember only the preference of the final established capture to leave. */
+    bool capture_closed(bool mute) {
+      if (--active_captures != 0) {
+        return false;
+      }
+      mute_on_exit = mute;
+      return true;
+    }
 
     std::unique_ptr<platf::audio_control_t> control;  ///< Platform audio-control implementation.
 

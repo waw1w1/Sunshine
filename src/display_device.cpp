@@ -13,6 +13,7 @@
 #include <optional>
 #include <regex>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // lib includes
@@ -116,6 +117,9 @@ namespace display_device {
     struct {
       std::mutex mutex {};
       std::chrono::milliseconds config_revert_delay {0};
+      bool paused {};  ///< The super screen owns the desktop.
+      bool reverting {};  ///< Last scheduled operation was restoration.
+      bool deferred_revert {};  ///< Resume an interrupted or explicitly requested restoration on release.
       std::unique_ptr<RetryScheduler<SettingsManagerInterface>> sm_instance {nullptr};
       std::shared_ptr<watched_settings_persistence_t> persistence_watch {};  ///< Observes whether revert left settings stored.
 #ifdef SUNSHINE_TESTS
@@ -842,6 +846,11 @@ namespace display_device {
      * @note This is function does not lock mutex.
      */
     void revert_configuration_unlocked(const revert_option_e option) {
+      if (DD_DATA.paused) {
+        DD_DATA.deferred_revert = true;
+        return;
+      }
+      DD_DATA.reverting = true;
       if (!DD_DATA.sm_instance) {
         // Platform is not supported, nothing to do.
         return;
@@ -969,11 +978,12 @@ namespace display_device {
 
   void configure_display(const SingleDisplayConfiguration &config) {
     std::lock_guard lock {DD_DATA.mutex};
-    if (!DD_DATA.sm_instance) {
+    if (!DD_DATA.sm_instance || DD_DATA.paused) {
       // Platform is not supported, nothing to do.
       return;
     }
 
+    DD_DATA.reverting = false;
     BOOST_LOG(info) << "Scheduling display device configuration:\n"
                     << toJson(config);
 
@@ -1001,6 +1011,22 @@ namespace display_device {
   void revert_configuration() {
     std::lock_guard lock {DD_DATA.mutex};
     revert_configuration_unlocked(revert_option_e::try_indefinitely_with_delay);
+  }
+
+  void pause_configuration(bool paused) {
+    std::lock_guard lock {DD_DATA.mutex};
+    if (DD_DATA.paused == paused) {
+      return;
+    }
+    DD_DATA.paused = paused;
+    if (paused && DD_DATA.sm_instance) {
+      DD_DATA.sm_instance->execute([](auto &, auto &stop_token) {
+        DD_DATA.deferred_revert = DD_DATA.reverting && DD_DATA.sm_instance->isScheduled();
+        stop_token.requestStop();
+      });
+    } else if (!paused && std::exchange(DD_DATA.deferred_revert, false)) {
+      revert_configuration_unlocked(revert_option_e::try_indefinitely_with_delay);
+    }
   }
 
   bool reset_persistence() {

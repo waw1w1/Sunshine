@@ -96,11 +96,17 @@ namespace platf::dxgi {
     frame_pool = nullptr;
   }
 
+  DXGI_FORMAT select_wgc_capture_format(bool high_depth_requested, bool preserve_hdr_source) {
+    return high_depth_requested || preserve_hdr_source ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+  }
+
   /**
    * @brief Initialize the Windows.Graphics.Capture backend.
+   * @param display Display supplying the D3D device and capture output.
+   * @param format Capture format used by the frame pool.
    * @return 0 on success, -1 on failure.
    */
-  int wgc_capture_t::init(display_base_t *display, const ::video::config_t &config) {
+  int wgc_capture_t::init(display_base_t *display, DXGI_FORMAT format) {
     HRESULT status;
     dxgi::dxgi_t dxgi;
     winrt::com_ptr<::IInspectable> d3d_comhandle;
@@ -132,12 +138,7 @@ namespace platf::dxgi {
       return -1;
     }
 
-    if (config.dynamicRange) {
-      display->capture_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    } else {
-      display->capture_format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    }
-
+    display->capture_format = format;
     try {
       frame_pool = winrt::Direct3D11CaptureFramePool::CreateFreeThreaded(uwp_device, static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(display->capture_format), 2, item.Size());
       capture_session = frame_pool.CreateCaptureSession(item);
@@ -202,7 +203,7 @@ namespace platf::dxgi {
    * @brief Get the next frame from the producer thread.
    * If not available, the capture thread blocks until one is, or the wait times out.
    */
-  capture_e wgc_capture_t::next_frame(std::chrono::milliseconds timeout, ID3D11Texture2D **out, uint64_t &out_time) {
+  capture_e wgc_capture_t::next_frame(std::chrono::milliseconds timeout, ID3D11Texture2D **out, std::chrono::steady_clock::time_point &out_time) {
     // this CONSUMER runs in the capture thread
     release_frame();
 
@@ -229,7 +230,7 @@ namespace platf::dxgi {
       return capture_e::capture_error;
     }
     capture_access->GetInterface(IID_ID3D11Texture2D, (void **) out);
-    out_time = consumed_frame.SystemRelativeTime().count();  // raw ticks from query performance counter
+    out_time = wgc_frame_timestamp(consumed_frame.SystemRelativeTime());
     return capture_e::ok;
   }
 
@@ -253,7 +254,7 @@ namespace platf::dxgi {
   }
 
   int display_wgc_ram_t::init(const ::video::config_t &config, const std::string &display_name) {
-    if (display_base_t::init(config, display_name) || dup.init(this, config)) {
+    if (display_base_t::init(config, display_name) || dup.init(this, select_wgc_capture_format(config.dynamicRange != 0, false))) {
       return -1;
     }
 
@@ -267,14 +268,13 @@ namespace platf::dxgi {
   capture_e display_wgc_ram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {
     HRESULT status;
     texture2d_t src;
-    uint64_t frame_qpc;
+    std::chrono::steady_clock::time_point frame_timestamp;
     dup.set_cursor_visible(cursor_visible);
-    auto capture_status = dup.next_frame(timeout, &src, frame_qpc);
+    auto capture_status = dup.next_frame(timeout, &src, frame_timestamp);
     if (capture_status != capture_e::ok) {
       return capture_status;
     }
 
-    auto frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), frame_qpc);
     D3D11_TEXTURE2D_DESC desc;
     src->GetDesc(&desc);
 

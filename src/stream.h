@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <memory>
 #include <utility>
 
 // lib includes
@@ -78,8 +79,9 @@ namespace stream {
      * @brief Wait for worker threads owned by the session to exit.
      *
      * @param session Active streaming or pairing session for the request.
+     * @param cancel_app Whether the caller will stop the app and restore ordinary display configuration.
      */
-    void join(session_t &session);
+    void join(session_t &session, bool cancel_app = false);
     /**
      * @brief Platform handle returned from stream setup.
      *
@@ -94,5 +96,12 @@ namespace stream {
      * @return PEM certificate associated with the session's client.
      */
     const std::string &client_cert(session_t &session);
+
+    /**
+     * @brief Access the diagnostic measurements owned by an active streaming session.
+     * @param session Stream receiving video encoder output.
+     * @return Shared diagnostic state, or null if @p session is absent or has not started.
+     */
+    std::shared_ptr<diagnostics::session_t> video_diagnostics(session_t *session);
   }  // namespace session
 }  // namespace stream

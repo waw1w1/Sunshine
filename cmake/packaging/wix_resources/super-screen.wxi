@@ -1,0 +1,17 @@
+<Include xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <!-- Embedded so rollback and commit also work after RemoveFiles. -->
+    <Binary Id="MttInstaller" SourceFile="$(sys.SOURCEFILEDIR)../tools/sunshine-mtt-setup.exe" />
+    <CustomAction Id="MttInstall" BinaryRef="MttInstaller" ExeCommand='install "[INSTALL_ROOT]drivers\MttVDD"' Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="MttRollbackInstall" BinaryRef="MttInstaller" ExeCommand="rollback-install" Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="MttUninstall" BinaryRef="MttInstaller" ExeCommand="uninstall" Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="MttRollbackUninstall" BinaryRef="MttInstaller" ExeCommand="rollback-uninstall" Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="MttCommit" BinaryRef="MttInstaller" ExeCommand="commit" Execute="commit" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+        <Custom Action="MttRollbackInstall" After="InstallFiles" Condition='NOT (REMOVE="ALL")' />
+        <Custom Action="MttInstall" After="MttRollbackInstall" Condition='NOT (REMOVE="ALL")' />
+        <!-- During a major upgrade the incoming package adopts the existing owned device. -->
+        <Custom Action="MttRollbackUninstall" Before="MttUninstall" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+        <Custom Action="MttUninstall" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+        <Custom Action="MttCommit" Before="InstallFinalize" Condition="NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+</Include>

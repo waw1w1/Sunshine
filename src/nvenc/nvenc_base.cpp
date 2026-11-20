@@ -216,10 +216,6 @@ namespace NVENC_NAMESPACE {
       BOOST_LOG(error) << "NvEnc: gpu doesn't support YUV444 encode";
       return false;
     }
-    if (async_event_handle && !get_encoder_cap(encode_guid, NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT)) {
-      BOOST_LOG(warning) << "NvEnc: gpu doesn't support async encode";
-      async_event_handle = nullptr;
-    }
     encoder_params.rfi = get_encoder_cap(encode_guid, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION);
     return true;
   }
@@ -489,13 +485,14 @@ namespace NVENC_NAMESPACE {
       BOOST_LOG(error) << "NvEnc: NvEncInitializeEncoder() failed: " << last_nvenc_error_string;
       return false;
     }
-    if (async_event_handle) {
+    if (init_params.enableEncodeAsync) {
       NV_ENC_EVENT_PARAMS event_params = {.version = NV_ENC_EVENT_PARAMS_VER};
       event_params.completionEvent = async_event_handle;
       if (nvenc_failed(nvenc->nvEncRegisterAsyncEvent(encoder, &event_params))) {
         BOOST_LOG(error) << "NvEnc: NvEncRegisterAsyncEvent() failed: " << last_nvenc_error_string;
         return false;
       }
+      registered_event = async_event_handle;
     }
 
     NV_ENC_CREATE_BITSTREAM_BUFFER create_bitstream_buffer = {.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER};
@@ -641,7 +638,10 @@ namespace NVENC_NAMESPACE {
     init_params.presetGUID = quality_preset_guid_from_number(config.quality_preset);
     init_params.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
     init_params.enablePTD = 1;
-    init_params.enableEncodeAsync = async_event_handle ? 1 : 0;
+    init_params.enableEncodeAsync = async_event_handle && get_encoder_cap(init_params.encodeGUID, NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT);
+    if (async_event_handle && !init_params.enableEncodeAsync) {
+      BOOST_LOG(warning) << "NvEnc: gpu doesn't support async encode";
+    }
     init_params.enableWeightedPrediction = config.weighted_prediction &&
                                            get_encoder_cap(init_params.encodeGUID, NV_ENC_CAPS_SUPPORT_WEIGHTED_PREDICTION);
     init_params.encodeWidth = encoder_params.width;
@@ -688,12 +688,13 @@ namespace NVENC_NAMESPACE {
       }
       output_bitstream = nullptr;
     }
-    if (encoder && async_event_handle) {
+    if (registered_event) {
       NV_ENC_EVENT_PARAMS event_params = {.version = NV_ENC_EVENT_PARAMS_VER};
-      event_params.completionEvent = async_event_handle;
+      event_params.completionEvent = registered_event;
       if (nvenc_failed(nvenc->nvEncUnregisterAsyncEvent(encoder, &event_params))) {
         BOOST_LOG(error) << "NvEnc: NvEncUnregisterAsyncEvent() failed: " << last_nvenc_error_string;
       }
+      registered_event = nullptr;
     }
     if (registered_input_buffer) {
       if (nvenc_failed(nvenc->nvEncUnregisterResource(encoder, registered_input_buffer))) {
@@ -747,7 +748,7 @@ namespace NVENC_NAMESPACE {
     pic_params.inputBuffer = mapped_input_buffer.mappedResource;
     pic_params.bufferFmt = mapped_input_buffer.mappedBufferFmt;
     pic_params.outputBitstream = output_bitstream;
-    pic_params.completionEvent = async_event_handle;
+    pic_params.completionEvent = registered_event;
 
     if (nvenc_failed(nvenc->nvEncEncodePicture(encoder, &pic_params))) {
       BOOST_LOG(error) << "NvEnc: NvEncEncodePicture() failed: " << last_nvenc_error_string;
@@ -756,9 +757,9 @@ namespace NVENC_NAMESPACE {
 
     NV_ENC_LOCK_BITSTREAM lock_bitstream = {.version = NV_ENC_LOCK_BITSTREAM_VER};
     lock_bitstream.outputBitstream = output_bitstream;
-    lock_bitstream.doNotWait = async_event_handle ? 1 : 0;
+    lock_bitstream.doNotWait = registered_event ? 1 : 0;
 
-    if (async_event_handle && !wait_for_async_event(100)) {
+    if (registered_event && !wait_for_async_event(100)) {
       BOOST_LOG(error) << "NvEnc: frame " << frame_index << " encode wait timeout";
       return {};
     }

@@ -19,6 +19,9 @@ option(SUNSHINE_CONFIGURE_ONLY "Configure special files only, then exit." OFF)
 option(SUNSHINE_ENABLE_TRAY "Enable system tray icon." ON)
 
 if(WIN32)
+    option(SUNSHINE_JOINT_TEST_PRESERVE_DISPLAYS
+            "Keep the physical desktop active during virtual screen tests." OFF)
+    option(SUNSHINE_PACKAGE_SUPER_SCREEN "Build the x64 installer with the signed Virtual Display Driver." OFF)
     option(SUNSHINE_USE_STATIC_QT
             "Require static Qt libraries and their static third-party dependencies." ON)
 endif()

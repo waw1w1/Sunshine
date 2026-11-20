@@ -159,6 +159,8 @@ namespace NVENC_NAMESPACE {
                                                        ///< Can be set in constructor or `init_library()`, must override `wait_for_async_event()`.
 
   private:
+    completion_event_t *registered_event = nullptr;  ///< Event successfully registered with the current NVENC session.
+
     /**
      * @brief Query one encoder capability.
      *

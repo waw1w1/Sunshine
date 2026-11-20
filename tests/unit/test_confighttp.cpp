@@ -11,6 +11,7 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -34,6 +35,7 @@
 #include <src/network.h>
 #include <src/nvhttp.h>
 #include <src/process.h>
+#include <src/stream_diagnostics.h>
 #include <src/utility.h>
 
 #ifdef SUNSHINE_BUILD_PORTAL
@@ -336,6 +338,7 @@ protected:
     };
 
     server->resource["^/virtual-input-status-test$"]["GET"] = confighttp::getVirtualInputStatus;
+    server->resource["^/api/stream-diagnostics(/export)?$"]["GET"] = confighttp::getStreamDiagnostics;
     server->resource["^/virtual-input-license-test$"]["GET"] = confighttp::getVirtualInputLicense;
     server->resource["^/virtual-input-license-test$"]["POST"] = confighttp::updateVirtualInputLicense;
     server->resource["^/permissions-test$"]["GET"] = confighttp::getPermissions;
@@ -572,6 +575,8 @@ INSTANTIATE_TEST_SUITE_P(
     endpoint_request_t {"CsrfToken", "GET", "/csrf-token-test", ""},
     endpoint_request_t {"BrowseDirectory", "GET", "/browse-test", ""},
     endpoint_request_t {"PairingList", "GET", "/pairing-test", ""},
+    endpoint_request_t {"StreamDiagnostics", "GET", "/api/stream-diagnostics", ""},
+    endpoint_request_t {"StreamDiagnosticsExport", "GET", "/api/stream-diagnostics/export", ""},
     endpoint_request_t {"PortalTokenReset", "POST", "/portal-token-reset-test", ""},
     endpoint_request_t {"VirtualInputStatus", "GET", "/virtual-input-status-test", ""},
     endpoint_request_t {"VirtualInputLicense", "GET", "/virtual-input-license-test", ""},
@@ -579,6 +584,37 @@ INSTANTIATE_TEST_SUITE_P(
   ),
   endpoint_request_name
 );
+
+/** @brief Both administrator views expose the same clock and only the export is a download. */
+TEST_F(ConfigHttpTest, ReadsStreamDiagnosticsAndDownloadsHistory) {
+  SimpleWeb::CaseInsensitiveMultimap headers;
+  headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  const auto session = stream::diagnostics::start_session(1920, 1080, 60);
+  const auto now = stream::diagnostics::clock::now();
+  session->record_encoded(123, true, now - 2ms, now);
+  session->record_client_fec_block(3, true, now);
+  stream::diagnostics::finish_session(session);
+  const auto id = session->snapshot(1, now).at("session_id");
+  for (const bool download : {false, true}) {
+    const auto response = client->request("GET", download ? "/api/stream-diagnostics/export" : "/api/stream-diagnostics", "", headers);
+    ASSERT_EQ(response->status_code, "200 OK");
+    EXPECT_EQ(response->header.find("Content-Disposition") != response->header.end(), download);
+    ASSERT_NE(response->header.find("Cache-Control"), response->header.end());
+    EXPECT_EQ(response->header.find("Cache-Control")->second, "no-store");
+    const auto snapshot = nlohmann::json::parse(response->content.string());
+    EXPECT_GT(snapshot.at("generated_at_unix_ms").get<std::int64_t>(), 0);
+    const auto &sessions = snapshot.at("sessions");
+    auto found = std::find_if(sessions.begin(), sessions.end(), [&](const auto &item) {
+      return item.at("session_id") == id;
+    });
+    ASSERT_NE(found, sessions.end());
+    EXPECT_EQ(found->at("active"), false);
+    const auto &window = found->at("windows").back();
+    EXPECT_EQ(window.at("capture_to_encode").at("max_frame_index"), 123);
+    EXPECT_EQ(window.at("client_fec_missing_data_packets"), 3);
+    EXPECT_EQ(window.at("client_fec_insufficient_shard_blocks"), 1);
+  }
+}
 
 TEST_P(CsrfProtectedConfigHttpEndpointTest, RejectsCrossOriginRequestWithoutToken) {
   const auto &request = GetParam();

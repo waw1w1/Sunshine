@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -24,6 +25,12 @@
 
 // local includes
 #include "crypto.h"
+
+#ifdef SUNSHINE_TESTS
+namespace super_screen {
+  class sessions_t;  ///< Stream generation registry bound to the display backend.
+}
+#endif
 
 /**
  * @brief Contains all the functions and variables related to the nvhttp (GameStream) server.
@@ -398,12 +405,23 @@ namespace nvhttp {
      * @param certificate_file Path to the server certificate PEM file.
      * @param private_key_file Path to the matching private key PEM file.
      * @param handler_scope Receives the scope runner that prevents destruction during callbacks.
+     * @param observe_identity If provided, report the paired client name for requests to the test identity endpoint.
      * @return HTTPS server ready for test endpoint configuration.
      */
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
       const std::string &certificate_file,
       const std::string &private_key_file,
-      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope
+      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
+      std::function<void(std::string)> observe_identity = {}
+    );
+
+    /** @brief Install deferred streaming routes with an isolated registry, identity, and cancellation callbacks. */
+    void install_screen_route(
+      SimpleWeb::ServerBase<SunshineHTTPS> &server,
+      super_screen::sessions_t &sessions,
+      std::string identity,
+      std::function<void()> stop_streams,
+      std::function<void()> finish_cancel
     );
 
     /**

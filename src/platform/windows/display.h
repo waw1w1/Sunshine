@@ -4,6 +4,10 @@
  */
 #pragma once
 
+// standard includes
+#include <optional>
+#include <string_view>
+
 // platform includes
 #include <d3d11.h>
 #include <d3d11_4.h>
@@ -194,21 +198,44 @@ namespace platf::dxgi {
     linear,  ///< Linear scRGB input; apply the sRGB curve.
     perceptual_quantizer,  ///< Linear scRGB input; encode with the Rec. 2100 PQ curve.
     gamma_encoded,  ///< Input is already sRGB gamma-encoded; apply no transfer curve.
+    tone_mapped,  ///< HDR scRGB input; roll off highlights before applying the SDR transfer curve.
   };
 
   /**
    * @brief Select the transfer handling for FP16 capture conversion.
    *
-   * HDR displays use the PQ shaders when the output format has them and the linear shaders otherwise,
-   * regardless of `gamma_encoded_sdr`. SDR displays use the linear shaders unless the
-   * `fp16_sdr_gamma_encoded` option is enabled, in which case no transfer curve is applied.
-   *
    * @param format Output surface format of the encoder.
-   * @param hdr Whether the display uses an HDR (ST 2084) color space.
+   * @param display_hdr Whether the capture comes from an HDR display.
+   * @param stream_hdr Whether the negotiated stream uses the Rec. 2100 PQ transfer.
    * @param gamma_encoded_sdr Whether the `fp16_sdr_gamma_encoded` option is enabled.
    * @return Transfer handling for the FP16 conversion shaders.
    */
-  fp16_transfer_e select_fp16_transfer(DXGI_FORMAT format, bool hdr, bool gamma_encoded_sdr);
+  fp16_transfer_e select_fp16_transfer(DXGI_FORMAT format, bool display_hdr, bool stream_hdr, bool gamma_encoded_sdr);
+
+  /**
+   * @brief Windows display configuration queries used to read the SDR white level.
+   */
+  struct sdr_white_display_api_t {
+    decltype(&GetDisplayConfigBufferSizes) sizes = GetDisplayConfigBufferSizes;  ///< Size buffers for active paths and modes.
+    decltype(&QueryDisplayConfig) query = QueryDisplayConfig;  ///< Read the active display paths and modes.
+    decltype(&DisplayConfigGetDeviceInfo) info = DisplayConfigGetDeviceInfo;  ///< Read source names and target white levels.
+  };
+
+  /**
+   * @brief Read the SDR white level for a capture output from the Windows display configuration.
+   * @param device_name GDI device name reported by DXGI for the capture output.
+   * @param api Windows display configuration query functions.
+   * @return SDR white in scRGB units, with 200 nits as the fallback.
+   */
+  float query_sdr_white_scrgb(std::wstring_view device_name, const sdr_white_display_api_t &api = {});
+
+  /**
+   * @brief Choose the Windows.Graphics.Capture pixel format.
+   * @param high_depth_requested Whether the stream requested a 10-bit encode.
+   * @param preserve_hdr_source Whether GPU capture needs to preserve HDR for stream-specific conversion.
+   * @return FP16 when requested or preserving HDR, otherwise BGRA8.
+   */
+  DXGI_FORMAT select_wgc_capture_format(bool high_depth_requested, bool preserve_hdr_source);
 
   class hwdevice_t;
 
@@ -626,6 +653,7 @@ namespace platf::dxgi {
      */
     std::unique_ptr<nvenc_encode_device_t> make_nvenc_encode_device(pix_fmt_e pix_fmt) override;
 
+    std::optional<float> hdr_sdr_white_scrgb;  ///< SDR white in scRGB units for an HDR capture session.
     std::atomic<uint32_t> next_image_id;  ///< Next image ID.
   };
 
@@ -744,6 +772,7 @@ namespace platf::dxgi {
     blend_t blend_disable;  ///< Blend disable.
 
     ps_t cursor_ps;  ///< Cursor ps.
+    ps_t cursor_ps_sdr_white;  ///< Alpha cursor shader for an HDR desktop captured for SDR.
     vs_t cursor_vs;  ///< Cursor vs.
 
     gpu_cursor_t cursor_alpha;  ///< Cursor alpha.
@@ -774,22 +803,22 @@ namespace platf::dxgi {
     ~wgc_capture_t();
 
     /**
-     * @brief Initialize D3D cursor rendering resources for GPU capture.
+     * @brief Initialize the Windows.Graphics.Capture frame pool and session.
      *
      * @param display Display object or identifier associated with the operation.
-     * @param config Configuration values to apply.
+     * @param format Capture format used by the frame pool.
      * @return 0 on success; nonzero or negative platform status on failure.
      */
-    int init(display_base_t *display, const ::video::config_t &config);
+    int init(display_base_t *display, DXGI_FORMAT format);
     /**
      * @brief Acquire the next frame from the Windows capture backend.
      *
      * @param timeout Maximum time to wait for the operation.
      * @param out Output object populated by the operation.
-     * @param out_time QPC timestamp associated with the acquired frame.
+     * @param out_time Steady-clock timestamp associated with the acquired frame.
      * @return Capture status for the frame acquisition attempt.
      */
-    capture_e next_frame(std::chrono::milliseconds timeout, ID3D11Texture2D **out, uint64_t &out_time);
+    capture_e next_frame(std::chrono::milliseconds timeout, ID3D11Texture2D **out, std::chrono::steady_clock::time_point &out_time);
     /**
      * @brief Release resources associated with frame.
      *

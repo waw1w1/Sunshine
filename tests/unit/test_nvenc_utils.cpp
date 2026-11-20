@@ -1,6 +1,6 @@
 /**
  * @file tests/unit/test_nvenc_utils.cpp
- * @brief Tests for NVENC SDK 13.1 format conversion and native handle forwarding.
+ * @brief Tests for NVENC SDK 13.1 format conversion, native handles, and encoder configuration.
  */
 
 #ifdef _WIN32
@@ -21,11 +21,15 @@
   #include "src/nvenc/nvenc_d3d11.h"
   #include "src/nvenc/nvenc_utils.h"
 
+namespace video {
+  bool init_nvenc_encoder(platf::nvenc_encode_device_t &encode_device, config_t client_config, int max_bitrate);
+}  // namespace video
+
 namespace {
   using namespace nvenc_1301;
 
   /**
-   * @brief Driver observations used to verify opaque encoder-session cleanup.
+   * @brief Controls and observations for the fake NVENC driver.
    */
   struct driver_state_t {
     NVENCSTATUS open_status = NV_ENC_SUCCESS;  ///< Status returned by the fake session-open callback.
@@ -34,6 +38,14 @@ namespace {
     int destructions = 0;  ///< Session-destroy calls observed by the driver.
     GUID selected_preset {};  ///< Preset GUID forwarded to the driver.
     int preset_queries = 0;  ///< Preset configuration calls observed by the driver.
+    NVENCSTATUS preset_status = NV_ENC_ERR_GENERIC;  ///< Status returned after preset selection.
+    bool supports_custom_vbv = false;  ///< Whether the driver supports configuring the VBV buffer.
+    NV_ENC_RC_PARAMS rate_control {};  ///< Rate control configuration supplied during encoder initialization.
+    bool async_supported = false;  ///< Async capability reported for the current session.
+    NVENCSTATUS registration_status = NV_ENC_SUCCESS;  ///< Result of registering an async completion event.
+    int registrations = 0;  ///< Async event registration attempts.
+    int unregistrations = 0;  ///< Async event unregistration attempts.
+    int initialization_attempts = 0;  ///< Number of encoder initialization calls received.
   };
 
   driver_state_t driver;  ///< Fake driver state and opaque session identity.
@@ -82,16 +94,16 @@ namespace {
     /**
      * @brief Install fake driver callbacks for one native device type.
      * @param cuda Whether the test uses a CUDA context instead of a D3D11 device.
-     * @param observe_preset Whether the driver should continue through preset selection.
+     * @param support_h264 Whether the driver should advertise H.264 and allow encoder initialization.
      * @note Unused session parameter types are inferred from the SDK callback signatures.
      */
-    explicit fake_session_encoder_t(bool cuda, bool observe_preset = false):
+    explicit fake_session_encoder_t(bool cuda, bool support_h264 = false):
         nvenc_base(cuda ? NV_ENC_DEVICE_TYPE_CUDA : NV_ENC_DEVICE_TYPE_DIRECTX) {
       nvenc = std::make_shared<NV_ENCODE_API_FUNCTION_LIST>();
       nvenc->nvEncOpenEncodeSessionEx = &open_session;
       nvenc->nvEncGetEncodeGUIDCount = &fail_guid_count;
       nvenc->nvEncDestroyEncoder = &destroy_session;
-      if (observe_preset) {
+      if (support_h264) {
         nvenc->nvEncGetEncodeGUIDCount = [](auto *, std::uint32_t *count) {
           *count = 1;
           return NV_ENC_SUCCESS;
@@ -102,12 +114,31 @@ namespace {
           return NV_ENC_SUCCESS;
         };
         nvenc->nvEncGetEncodeCaps = [](auto *, GUID, NV_ENC_CAPS_PARAM *params, int *value) {
-          *value = params->capsToQuery == NV_ENC_CAPS_WIDTH_MAX || params->capsToQuery == NV_ENC_CAPS_HEIGHT_MAX ? 4096 : 0;
+          switch (params->capsToQuery) {
+            case NV_ENC_CAPS_WIDTH_MAX:
+            case NV_ENC_CAPS_HEIGHT_MAX:
+              *value = 4096;
+              break;
+            case NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT:
+              *value = driver.async_supported;
+              break;
+            case NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE:
+              *value = driver.supports_custom_vbv;
+              break;
+            default:
+              *value = 0;
+              break;
+          }
           return NV_ENC_SUCCESS;
         };
         nvenc->nvEncGetEncodePresetConfigEx = [](auto *, GUID, GUID preset, NV_ENC_TUNING_INFO, NV_ENC_PRESET_CONFIG *) {
           driver.selected_preset = preset;
           ++driver.preset_queries;
+          return driver.preset_status;
+        };
+        nvenc->nvEncInitializeEncoder = [](auto *, NV_ENC_INITIALIZE_PARAMS *params) {
+          driver.rate_control = params->encodeConfig->rcParams;
+          ++driver.initialization_attempts;
           return NV_ENC_ERR_GENERIC;
         };
       }
@@ -119,6 +150,27 @@ namespace {
       }
     }
 
+    /** @brief Provide a fake completion event and stop initialization at bitstream allocation. */
+    void enable_test_event() {
+      async_event_handle = std::bit_cast<completion_event_t *>(&driver);
+      nvenc->nvEncInitializeEncoder = [](auto *, NV_ENC_INITIALIZE_PARAMS *) {
+        return NV_ENC_SUCCESS;
+      };
+      nvenc->nvEncRegisterAsyncEvent = [](auto *, NV_ENC_EVENT_PARAMS *params) {
+        EXPECT_EQ(params->completionEvent, &driver);
+        ++driver.registrations;
+        return driver.registration_status;
+      };
+      nvenc->nvEncUnregisterAsyncEvent = [](auto *, NV_ENC_EVENT_PARAMS *params) {
+        EXPECT_EQ(params->completionEvent, &driver);
+        ++driver.unregistrations;
+        return NV_ENC_SUCCESS;
+      };
+      nvenc->nvEncCreateBitstreamBuffer = [](auto *, NV_ENC_CREATE_BITSTREAM_BUFFER *) {
+        return NV_ENC_ERR_GENERIC;
+      };
+    }
+
   protected:
     bool init_library() override {
       return false;
@@ -128,6 +180,33 @@ namespace {
       ADD_FAILURE() << "Initialization should stop before registering an input buffer";
       return false;
     }
+  };
+
+  /**
+   * @brief Platform encode device that forwards initialization to a fake NVENC driver.
+   */
+  class fake_encode_device_t: public platf::nvenc_encode_device_t {
+  public:
+    /**
+     * @brief Configure the driver's requested VBV buffer increase.
+     * @param vbv_increase Percentage increase over a one-frame buffer.
+     */
+    explicit fake_encode_device_t(int vbv_increase) {
+      config.vbv_percentage_increase = vbv_increase;
+    }
+
+    bool init_encoder(const video::config_t &client_config, const video::sunshine_colorspace_t &encoder_colorspace) override {
+      return encoder.create_encoder(config, client_config, encoder_colorspace, platf::pix_fmt_e::nv12);
+    }
+
+    int convert(platf::img_t &) override {
+      ADD_FAILURE() << "The test driver stops before encoding frames";
+      return -1;
+    }
+
+  private:
+    fake_session_encoder_t encoder {false, true};  ///< Native SDK setup under test.
+    ::nvenc::nvenc_config config;  ///< Encoder options passed to the SDK setup.
   };
 
   /**
@@ -195,6 +274,76 @@ TEST(NvencPresetTest, PreservesGuidMappingsAndBoundaryFallbacks) {
     EXPECT_EQ(std::memcmp(&driver.selected_preset, &expected, sizeof(GUID)), 0) << number;
     EXPECT_EQ(driver.destructions, 1);
   }
+}
+
+/**
+ * @brief Verify the effective bitrate and VBV size submitted to the native driver.
+ */
+TEST(NvencRateControlTest, UsesTheHostBitrateCeilingForCbrAndVbv) {
+  struct rate_control_test_case_t {
+    int requested_bitrate;  ///< Client stream target in kbps.
+    int max_bitrate;  ///< Host ceiling in kbps.
+    int vbv_increase;  ///< Percentage increase of the one-frame VBV size.
+    bool supports_custom_vbv;  ///< Whether the driver supports a custom VBV size.
+    std::uint32_t expected_bitrate;  ///< Expected target in bits per second.
+    std::uint32_t expected_vbv_size;  ///< Expected VBV size in bits.
+  };
+
+  const std::array cases {
+    rate_control_test_case_t {12000, 6000, 0, true, 6000000, 100000},
+    rate_control_test_case_t {12000, 6000, 25, true, 6000000, 125000},
+    rate_control_test_case_t {12000, 6000, 25, false, 6000000, 0},
+    rate_control_test_case_t {3000, 6000, 0, true, 3000000, 50000},
+    rate_control_test_case_t {12000, 0, 0, true, 12000000, 200000},
+  };
+  for (const auto &test_case : cases) {
+    SCOPED_TRACE(testing::Message() << "requested=" << test_case.requested_bitrate << " max=" << test_case.max_bitrate << " VBV increase=" << test_case.vbv_increase << " custom VBV=" << test_case.supports_custom_vbv);
+    driver = {};
+    driver.preset_status = NV_ENC_SUCCESS;
+    driver.supports_custom_vbv = test_case.supports_custom_vbv;
+    fake_encode_device_t encode_device {test_case.vbv_increase};
+
+    video::config_t client_config {};
+    client_config.width = 64;
+    client_config.height = 64;
+    client_config.framerate = 60;
+    client_config.bitrate = test_case.requested_bitrate;
+    encode_device.colorspace = video::colorspace_from_client_config(client_config, false);
+
+    EXPECT_FALSE(video::init_nvenc_encoder(encode_device, client_config, test_case.max_bitrate));
+    ASSERT_EQ(driver.initialization_attempts, 1);
+    EXPECT_EQ(driver.rate_control.rateControlMode, NV_ENC_PARAMS_RC_CBR);
+    EXPECT_EQ(driver.rate_control.averageBitRate, test_case.expected_bitrate);
+    EXPECT_EQ(driver.rate_control.vbvBufferSize, test_case.expected_vbv_size);
+    EXPECT_EQ(client_config.bitrate, test_case.requested_bitrate);
+  }
+}
+
+/** @brief Early probe rejection, synchronous fallback, and an async retry release only registered events. */
+TEST(NvencCompletionEventTest, UnregistersOnlyAfterRegistrationOnTheCurrentSession) {
+  driver = {};
+  driver.preset_status = NV_ENC_SUCCESS;
+  fake_session_encoder_t encoder {false, true};
+  encoder.enable_test_event();
+  nvenc::nvenc_config config {};
+  video::config_t client {};
+  client.width = client.height = 64;
+  client.framerate = 60;
+  const auto colorspace = video::colorspace_from_client_config(client, false);
+  EXPECT_FALSE(encoder.create_encoder(config, client, colorspace, platf::pix_fmt_e::yuv444p16));
+  EXPECT_EQ(driver.unregistrations, 0);
+  EXPECT_FALSE(encoder.create_encoder(config, client, colorspace, platf::pix_fmt_e::nv12));
+  EXPECT_EQ(driver.unregistrations, 0);
+  driver.async_supported = true;
+  driver.registration_status = NV_ENC_ERR_GENERIC;
+  EXPECT_FALSE(encoder.create_encoder(config, client, colorspace, platf::pix_fmt_e::nv12));
+  EXPECT_EQ(driver.registrations, 1);
+  EXPECT_EQ(driver.unregistrations, 0);
+  driver.registration_status = NV_ENC_SUCCESS;
+  EXPECT_FALSE(encoder.create_encoder(config, client, colorspace, platf::pix_fmt_e::nv12));
+  encoder.destroy_encoder();
+  EXPECT_EQ(driver.registrations, 2);
+  EXPECT_EQ(driver.unregistrations, 1);
 }
 
 TEST(NvencCompletionEventTest, TypedEventCanBeSignaledAndIsClosedWithTheEncoder) {

@@ -3,7 +3,9 @@
  * @brief Definitions for audio capture and encoding.
  */
 // standard includes
+#include <algorithm>
 #include <array>
+#include <functional>
 #include <thread>
 
 // lib includes
@@ -17,6 +19,9 @@
 #include "platform/common.h"
 #include "thread_safe.h"
 #include "utility.h"
+#ifdef _WIN32
+  #include "platform/windows/audio_restore.h"
+#endif
 
 namespace audio {
   using namespace std::literals;
@@ -153,7 +158,52 @@ namespace audio {
   }
 
   /**
+   * @brief Reopen the capture input, waiting between failed attempts until shutdown.
+   * @tparam Open Callable to open and replace the capture input.
+   * @tparam Wait Callable to wait for cancellation for a given duration.
+   * @param open Open the capture input, returning whether it is ready.
+   * @param wait Wait for shutdown, returning whether shutdown was requested.
+   * @return Whether the input was reopened successfully.
+   */
+  template<class Open, class Wait>
+  static bool reopen_capture(const Open &open, const Wait &wait) {
+#ifdef _WIN32
+    auto delay = 50ms;
+#else
+    constexpr auto delay = 5000ms;
+#endif
+
+    while (!open()) {
+      BOOST_LOG(warning) << "Couldn't re-initialize audio input"sv;
+      if (wait(delay)) {
+        return false;
+      }
+#ifdef _WIN32
+      delay = std::min(delay * 2, 1000ms);
+#endif
+    }
+    return true;
+  }
+
+#ifdef SUNSHINE_TESTS
+  namespace tests {
+    /**
+     * @brief Exercise capture recovery with a fake opener and wait function.
+     * @param open Reports whether the simulated input is ready.
+     * @param wait Receives the actual retry delay and reports simulated shutdown.
+     * @return Whether the simulated input was reopened successfully.
+     */
+    bool reopen_audio_capture(const std::function<bool()> &open, const std::function<bool(std::chrono::milliseconds)> &wait) {
+      return reopen_capture(open, wait);
+    }
+  }  // namespace tests
+#endif
+
+  /**
    * @brief Run the capture loop for this backend.
+   * @param mail Session mailbox that signals shutdown.
+   * @param config Audio stream configuration.
+   * @param channel_data Session receiving the encoded audio packets.
    */
   void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data) {
     auto shutdown_event = mail->event<bool>(mail::shutdown);
@@ -209,12 +259,23 @@ namespace audio {
       }
     }
 
-    // Only the first to start a session may change the default sink
-    if (!ref->sink_flag->exchange(true, std::memory_order_acquire)) {
+    std::unique_lock route_lock {ref->routing_mutex};
+#ifdef _WIN32
+    if (ref->active_captures == 0 && ref->route_started) {
+      stop_audio_control(*ref.get());
+      if (ref->route_started) {
+        return;
+      }
+    }
+#endif
+    // Only the first to start a session may change the default sink.
+    if (!ref->route_started) {
+      ref->route_started = true;
       // If the selected sink is different than the current one, change sinks.
       ref->restore_sink = ref->sink.host != *sink;
       if (ref->restore_sink) {
         if (control->set_sink(*sink)) {
+          stop_audio_control(*ref.get());
           return;
         }
       }
@@ -223,10 +284,31 @@ namespace audio {
     auto frame_size = config.packetDuration * stream.sampleRate / 1000;
     bool host_audio = config.flags[config_t::HOST_AUDIO];
     bool continuous_audio = config.flags[config_t::CONTINUOUS_AUDIO];
-    auto mic = control->microphone(stream.mapping, stream.channelCount, stream.sampleRate, frame_size, continuous_audio, host_audio);
-    if (!mic) {
+    std::unique_ptr<platf::mic_t> mic;
+    const auto open_capture = [&] {
+      mic = control->microphone(stream.mapping, stream.channelCount, stream.sampleRate, frame_size, continuous_audio, host_audio);
+      return static_cast<bool>(mic);
+    };
+    if (!open_capture()) {
+      if (!ref->active_captures) {
+        stop_audio_control(*ref.get());
+      }
       return;
     }
+    ref->capture_opened();
+    route_lock.unlock();
+    auto release_capture = util::fail_guard([&] {
+      mic.reset();
+      std::lock_guard lock {ref->routing_mutex};
+      const bool last = ref->capture_closed(config.flags[config_t::MUTE_ON_EXIT]);
+#ifdef _WIN32
+      if (last) {
+        stop_audio_control(*ref.get());
+      }
+#else
+      (void) last;
+#endif
+    });
 
     // Audio is initialized, so we don't want to print the failure message
     init_failure_fg.disable();
@@ -259,12 +341,11 @@ namespace audio {
         case platf::capture_e::reinit:
           BOOST_LOG(info) << "Reinitializing audio capture"sv;
           mic.reset();
-          do {
-            mic = control->microphone(stream.mapping, stream.channelCount, stream.sampleRate, frame_size, continuous_audio, host_audio);
-            if (!mic) {
-              BOOST_LOG(warning) << "Couldn't re-initialize audio input"sv;
-            }
-          } while (!mic && !shutdown_event->view(5s));
+          if (shutdown_event->peek() || !reopen_capture(open_capture, [&shutdown_event](auto delay) {
+                return static_cast<bool>(shutdown_event->view(delay));
+              })) {
+            return;
+          }
           continue;
         default:
           return;
@@ -313,8 +394,6 @@ namespace audio {
       BOOST_LOG(warning) << "There will be no audio"sv;
     });
 
-    ctx.sink_flag = std::make_unique<std::atomic_bool>(false);
-
     // The default sink has not been replaced yet.
     ctx.restore_sink = false;
 
@@ -336,6 +415,16 @@ namespace audio {
   }
 
   void stop_audio_control(audio_ctx_t &ctx) {
+    if (!ctx.route_started) {
+      return;
+    }
+#ifdef _WIN32
+    ctx.route_started = !platf::audio::finish_capture(*ctx.control, ctx.mute_on_exit);
+    if (!ctx.route_started) {
+      ctx.mute_on_exit = false;
+    }
+#else
+    ctx.route_started = false;
     // restore audio-sink if applicable
     if (!ctx.restore_sink) {
       return;
@@ -347,6 +436,7 @@ namespace audio {
       // Best effort, it's allowed to fail
       ctx.control->set_sink(sink);
     }
+#endif
   }
 
   void apply_surround_params(opus_stream_config_t &stream, const stream_params_t &params) {

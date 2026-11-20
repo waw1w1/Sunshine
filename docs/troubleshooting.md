@@ -51,6 +51,14 @@ devices by finding the device in `/sys/bus/usb/devices/` and writing `0` to the 
 
 ### Network performance test
 
+In the Web UI, open **Troubleshooting → Stream diagnostics** to compare capture-to-encode time,
+the host send queue, and whole-frame transmission time with Moonlight's performance overlay at the
+same UTC time. The send stage includes pacing and error correction. Client FEC reports describe
+individual blocks observed by a reporting client. Missing reports leave network loss unknown.
+Use **Review by time** to look up a stall by its UTC time, or **Download history (JSON)** to save the
+retained windows before restarting the host. The host retains an hour per session and the last four ended sessions.
+For a repeatable phone comparison, see the [Android A/B test plan (Chinese)](streaming_phone_ab.md).
+
 For real-time game streaming the most important characteristic of the network
 path between server and client is not pure bandwidth but rather stability and
 consistency (low latency with low variance, minimal or no packet loss).

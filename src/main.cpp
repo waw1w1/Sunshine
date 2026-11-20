@@ -42,6 +42,7 @@
 #include "nvhttp.h"
 #include "platform/permissions.h"
 #include "process.h"
+#include "super_screen.h"
 #include "system_tray.h"
 #include "upnp.h"
 #include "video.h"
@@ -291,7 +292,11 @@ int main(int argc, char *argv[]) {
   // Adding guard here first as it also performs recovery after crash,
   // otherwise people could theoretically end up without display output.
   // It also should be destroyed before forced shutdown to expedite the cleanup.
-  auto display_device_deinit_guard = display_device::init(platf::appdata() / "display_device.state", config::video);
+  std::unique_ptr<platf::deinit_t> display_device_deinit_guard;
+  // Reverse destruction order stops recovery before releasing the display manager.
+  auto super_screen_retry_guard = util::fail_guard(super_screen::backend::stop_retry);
+  super_screen::backend::recover(platf::appdata() / "super_screen.state");
+  display_device_deinit_guard = display_device::init(platf::appdata() / "display_device.state", config::video);
   if (!display_device_deinit_guard) {
     BOOST_LOG(error) << "Display device session failed to initialize"sv;
   }
@@ -405,6 +410,7 @@ int main(int argc, char *argv[]) {
       system_tray::end_tray();
     }
 
+    super_screen::backend::stop_retry();
     display_device_deinit_guard = nullptr;
   });
 
@@ -425,6 +431,7 @@ int main(int argc, char *argv[]) {
       system_tray::end_tray();
     }
 
+    super_screen::backend::stop_retry();
     display_device_deinit_guard = nullptr;
   });
 
@@ -561,6 +568,9 @@ int main(int argc, char *argv[]) {
   configThread.join();
   rtspThread.join();
 
+  super_screen::backend::stop_retry();
+  super_screen_retry_guard.disable();
+  super_screen::backend::restore();
   task_pool.stop();
   task_pool.join();
 

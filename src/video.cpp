@@ -34,6 +34,9 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_encoder.h"
 #include "platform/common.h"
+#include "stream.h"
+#include "stream_diagnostics.h"
+#include "super_screen.h"
 #include "sync.h"
 #include "video.h"
 
@@ -1538,6 +1541,12 @@ namespace video {
     }
   }
 
+  /** @brief Resolve the actual capture target for probing during normal and exclusive sessions. */
+  std::string capture_output_name() {
+    auto exclusive = super_screen::backend::capture_name();
+    return exclusive.empty() ? display_device::map_output_name(config::video.output_name) : exclusive;
+  }
+
   /**
    * @brief Update the list of display names before or during a stream.
    * @details This will attempt to keep `current_display_index` pointing at the same display.
@@ -1547,48 +1556,46 @@ namespace video {
    */
   void refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index) {
     // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
-    const auto output_name {display_device::map_output_name(config::video.output_name)};
-    std::string current_display_name;
-
-    // If we have a current display index, let's start with that
-    if (current_display_index >= 0 && current_display_index < display_names.size()) {
-      current_display_name = display_names.at(current_display_index);
-    }
-
-    // Refresh the display names
-    auto old_display_names = std::move(display_names);
-    display_names = platf::display_names(dev_type);
-
-    // If we now have no displays, let's put the old display array back and fail
-    if (display_names.empty() && !old_display_names.empty()) {
-      BOOST_LOG(error) << "No displays were found after reenumeration!"sv;
-      display_names = std::move(old_display_names);
+    const auto exclusive = super_screen::backend::capture_name();
+    if (!exclusive.empty()) {
+      display_names.assign(1, exclusive);
+      current_display_index = 0;
       return;
-    } else if (display_names.empty()) {
-      display_names.emplace_back(output_name);
+    }
+    const auto output_name {display_device::map_output_name(config::video.output_name)};
+    update_capture_targets(display_names, current_display_index, platf::display_names(dev_type), output_name);
+  }
+
+  void update_capture_targets(std::vector<std::string> &names, int &index, std::vector<std::string> available, const std::string &configured) {
+    const bool selected = index >= 0 && static_cast<std::size_t>(index) < names.size();
+    if (available.empty()) {
+      if (selected) {
+        // Capture can briefly see no outputs while Windows removes a virtual adapter.
+        return;
+      }
+      names.assign(1, configured);
+      index = 0;
+      return;
     }
 
-    // We now have a new display name list, so reset the index back to 0
-    current_display_index = 0;
+    const auto &preferred = selected && !names[index].empty() ? names[index] : configured;
+    const auto match = std::find(available.begin(), available.end(), preferred);
+    index = match == available.end() ? 0 : static_cast<int>(match - available.begin());
+    names = std::move(available);
+  }
 
-    // If we had a name previously, let's try to find it in the new list
-    if (!current_display_name.empty()) {
-      for (int x = 0; x < display_names.size(); ++x) {
-        if (display_names[x] == current_display_name) {
-          current_display_index = x;
-          return;
-        }
-      }
-
-      // The old display was removed, so we'll start back at the first display again
-      BOOST_LOG(warning) << "Previous active display ["sv << current_display_name << "] is no longer present"sv;
-    } else {
-      for (int x = 0; x < display_names.size(); ++x) {
-        if (display_names[x] == output_name) {
-          current_display_index = x;
-          return;
-        }
-      }
+  /**
+   * @brief Refresh outputs after a topology change and consume any queued display selection.
+   * @details A negative selection reselects the configured target after a super screen transition.
+   */
+  void refresh_capture_target(platf::mem_type_e type, std::vector<std::string> &names, int &index, const safe::mail_raw_t::event_t<int> &selection) {
+    auto requested = selection->try_pop();
+    if (requested && *requested < 0) {
+      index = -1;
+    }
+    refresh_displays(type, names, index);
+    if (requested && *requested >= 0) {
+      index = std::clamp(*requested, 0, static_cast<int>(names.size()) - 1);
     }
   }
 
@@ -1822,13 +1829,7 @@ namespace video {
               // only support a single display session per device/application.
               disp.reset();
 
-              // Refresh display names since a display removal might have caused the reinitialization
-              refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
-
-              // Process any pending display switch with the new list of displays
-              if (switch_display_event->peek()) {
-                display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
-              }
+              refresh_capture_target(encoder.platform_formats->dev_type, display_names, display_p, switch_display_event);
 
               // reset_display() will sleep between retries
               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
@@ -1857,29 +1858,59 @@ namespace video {
     }
   }
 
-  void remember_frame_timestamp(frame_timestamp_queue_t &timestamps, int64_t frame_nr, const std::optional<std::chrono::steady_clock::time_point> &frame_timestamp) {
+  void remember_frame_timestamp(frame_timestamp_queue_t &timestamps, int64_t frame_nr, const std::optional<std::chrono::steady_clock::time_point> &frame_timestamp, bool fresh_capture) {
     if (!frame_timestamp) {
       return;
     }
 
-    timestamps.emplace_back(frame_nr, *frame_timestamp);
+    timestamps.emplace_back(frame_nr, *frame_timestamp, fresh_capture);
     if (timestamps.size() > 128) {
       timestamps.pop_front();
     }
   }
 
-  std::optional<std::chrono::steady_clock::time_point> match_frame_timestamp(frame_timestamp_queue_t &timestamps, int64_t pts) {
-    while (!timestamps.empty() && timestamps.front().first < pts) {
+  std::optional<std::chrono::steady_clock::time_point> match_frame_timestamp(frame_timestamp_queue_t &timestamps, int64_t pts, bool *fresh_capture) {
+    while (!timestamps.empty() && timestamps.front().pts < pts) {
       timestamps.pop_front();
     }
 
-    if (!timestamps.empty() && timestamps.front().first == pts) {
-      auto timestamp = timestamps.front().second;
+    if (!timestamps.empty() && timestamps.front().pts == pts) {
+      const auto [_, timestamp, fresh] = timestamps.front();
       timestamps.pop_front();
+      if (fresh_capture) {
+        *fresh_capture = fresh;
+      }
       return timestamp;
     }
 
+    if (fresh_capture) {
+      *fresh_capture = false;
+    }
     return std::nullopt;
+  }
+
+  /**
+   * @brief Attach an encoder-output time to a packet and record the completed encoder stage.
+   * @param packet Video packet about to be queued for the sender.
+   * @param encoded_at Timestamp when the encoder produced the output bytes.
+   * @param fresh_capture Whether the packet's capture timestamp is for freshly captured input.
+   */
+  void record_encoded(packet_raw_t &packet, std::chrono::steady_clock::time_point encoded_at, bool fresh_capture) {
+    packet.diagnostics = stream::session::video_diagnostics(packet.channel_data);
+    if (packet.diagnostics) {
+      packet.encoded_at = encoded_at;
+      packet.diagnostics->record_encoded(static_cast<std::uint32_t>(packet.frame_index()), packet.is_idr(), fresh_capture ? packet.frame_timestamp : std::nullopt, encoded_at);
+    }
+  }
+
+  bool queue_encoded_packet(safe::queue_t<packet_t> &packets, packet_t packet) {
+    auto result = packets.raise_with_evictions(std::move(packet));
+    for (const auto &evicted : result.evicted) {
+      if (evicted && evicted->diagnostics) {
+        evicted->diagnostics->record_queue_drop(result.evicted_at);
+      }
+    }
+    return result.accepted;
   }
 
   /**
@@ -1890,13 +1921,14 @@ namespace video {
    * @param packets Output queue that receives encoded packets.
    * @param channel_data Stream session that receives each encoded packet.
    * @param frame_timestamp Capture timestamp associated with the encoded frame.
+   * @param fresh_capture Whether the input was freshly captured.
    * @return 0 when packets are queued; nonzero when encoding or packetization fails.
    */
-  int encode_avcodec(int64_t frame_nr, avcodec_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+  int encode_avcodec(int64_t frame_nr, avcodec_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, bool fresh_capture) {
     auto &frame = session.device->frame;
     frame->pts = frame_nr;
 
-    remember_frame_timestamp(session.frame_timestamps, frame_nr, frame_timestamp);
+    remember_frame_timestamp(session.frame_timestamps, frame_nr, frame_timestamp, fresh_capture);
 
     auto &ctx = session.avcodec_ctx;
 
@@ -1922,6 +1954,7 @@ namespace video {
       } else if (ret < 0) {
         return ret;
       }
+      const auto encoded_at = std::chrono::steady_clock::now();
 
       if (av_packet->flags & AV_PKT_FLAG_KEY) {
         BOOST_LOG(debug) << "Frame "sv << frame_nr << ": IDR Keyframe (AV_FRAME_FLAG_KEY)"sv;
@@ -1956,11 +1989,13 @@ namespace video {
         );
       }
 
-      packet->frame_timestamp = match_frame_timestamp(session.frame_timestamps, av_packet->pts);
+      bool packet_fresh_capture;
+      packet->frame_timestamp = match_frame_timestamp(session.frame_timestamps, av_packet->pts, &packet_fresh_capture);
 
       packet->replacements = &session.replacements;
       packet->channel_data = channel_data;
-      packets->raise(std::move(packet));
+      record_encoded(*packet, encoded_at, packet_fresh_capture);
+      queue_encoded_packet(*packets, std::move(packet));
     }
 
     return 0;
@@ -1974,10 +2009,12 @@ namespace video {
    * @param packets Output queue that receives the encoded packet.
    * @param channel_data Stream session that receives the encoded packet.
    * @param frame_timestamp Capture timestamp associated with the encoded frame.
+   * @param fresh_capture Whether the input was freshly captured.
    * @return 0 when packets are queued; nonzero when NVENC encoding fails.
    */
-  int encode_nvenc(int64_t frame_nr, nvenc_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+  int encode_nvenc(int64_t frame_nr, nvenc_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, bool fresh_capture) {
     auto encoded_frame = session.encode_frame(frame_nr);
+    const auto encoded_at = std::chrono::steady_clock::now();
     if (encoded_frame.data.empty()) {
       BOOST_LOG(error) << "NvENC returned empty packet";
       return -1;
@@ -1991,7 +2028,8 @@ namespace video {
     packet->channel_data = channel_data;
     packet->after_ref_frame_invalidation = encoded_frame.after_ref_frame_invalidation;
     packet->frame_timestamp = frame_timestamp;
-    packets->raise(std::move(packet));
+    record_encoded(*packet, encoded_at, fresh_capture && frame_nr == encoded_frame.frame_index);
+    queue_encoded_packet(*packets, std::move(packet));
 
     return 0;
   }
@@ -2004,10 +2042,12 @@ namespace video {
    * @param packets Output queue that receives the encoded packet.
    * @param channel_data Stream session that receives the encoded packet.
    * @param frame_timestamp Capture timestamp associated with the encoded frame.
+   * @param fresh_capture Whether the input was freshly captured.
    * @return 0 when packets are queued; nonzero when VideoToolbox encoding fails.
    */
-  int encode_vt(int64_t frame_nr, vt_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+  int encode_vt(int64_t frame_nr, vt_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, bool fresh_capture) {
     auto encoded_frame = session.encode_frame(frame_nr);
+    const auto encoded_at = std::chrono::steady_clock::now();
     if (encoded_frame.data.empty()) {
       BOOST_LOG(error) << "VideoToolbox returned empty packet";
       return -1;
@@ -2020,7 +2060,8 @@ namespace video {
     auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
     packet->channel_data = channel_data;
     packet->frame_timestamp = frame_timestamp;
-    packets->raise(std::move(packet));
+    record_encoded(*packet, encoded_at, fresh_capture && frame_nr == encoded_frame.frame_index);
+    queue_encoded_packet(*packets, std::move(packet));
 
     return 0;
   }
@@ -2033,18 +2074,25 @@ namespace video {
    * @param packets Packets queued or emitted by the stream.
    * @param channel_data Channel data.
    * @param frame_timestamp Frame timestamp.
+   * @param fresh_capture Whether the input was freshly captured.
    * @return 0 when the frame is encoded and queued; nonzero on encoder failure.
    */
-  int encode(int64_t frame_nr, encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+  int encode(int64_t frame_nr, encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, bool fresh_capture = true) {
+    int result = -1;
     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
-      return encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp);
+      result = encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, fresh_capture);
     } else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
-      return encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp);
+      result = encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp, fresh_capture);
     } else if (auto vt_session = dynamic_cast<vt_encode_session_t *>(&session)) {
-      return encode_vt(frame_nr, *vt_session, packets, channel_data, frame_timestamp);
+      result = encode_vt(frame_nr, *vt_session, packets, channel_data, frame_timestamp, fresh_capture);
     }
 
-    return -1;
+    if (result != 0) {
+      if (auto diagnostics = stream::session::video_diagnostics(channel_data)) {
+        diagnostics->record_encode_failure();
+      }
+    }
+    return result;
   }
 
   /**
@@ -2447,14 +2495,30 @@ namespace video {
   }
 
   /**
+   * @brief Initialize a native NVENC device with the effective session bitrate.
+   *
+   * @param encode_device Native NVENC encode device.
+   * @param client_config Client stream configuration copied before applying the limit.
+   * @param max_bitrate Session bitrate ceiling in kbps, or zero for no ceiling.
+   * @return True when the device accepts the effective configuration.
+   */
+  bool init_nvenc_encoder(platf::nvenc_encode_device_t &encode_device, config_t client_config, int max_bitrate) {
+    if (max_bitrate > 0) {
+      client_config.bitrate = std::min(client_config.bitrate, max_bitrate);
+    }
+    return encode_device.init_encoder(client_config, encode_device.colorspace);
+  }
+
+  /**
    * @brief Create NVENC encode session.
    *
    * @param client_config Client stream configuration negotiated for this session.
    * @param encode_device Encode device.
+   * @param max_bitrate Session bitrate ceiling in kbps, or zero for no ceiling.
    * @return Constructed NVENC encode session object.
    */
-  std::unique_ptr<nvenc_encode_session_t> make_nvenc_encode_session(const config_t &client_config, std::unique_ptr<platf::nvenc_encode_device_t> encode_device) {
-    if (!encode_device->init_encoder(client_config, encode_device->colorspace)) {
+  std::unique_ptr<nvenc_encode_session_t> make_nvenc_encode_session(const config_t &client_config, std::unique_ptr<platf::nvenc_encode_device_t> encode_device, int max_bitrate) {
+    if (!init_nvenc_encoder(*encode_device, client_config, max_bitrate)) {
       return nullptr;
     }
 
@@ -2485,15 +2549,16 @@ namespace video {
    * @param width Frame or display width in pixels.
    * @param height Frame or display height in pixels.
    * @param encode_device Encode device.
+   * @param nvenc_max_bitrate Native NVENC bitrate ceiling in kbps, or zero for probing or no ceiling.
    * @return Constructed encode session object.
    */
-  std::unique_ptr<encode_session_t> make_encode_session(platf::display_t *disp, const encoder_t &encoder, const config_t &config, int width, int height, std::unique_ptr<platf::encode_device_t> encode_device) {
+  std::unique_ptr<encode_session_t> make_encode_session(platf::display_t *disp, const encoder_t &encoder, const config_t &config, int width, int height, std::unique_ptr<platf::encode_device_t> encode_device, int nvenc_max_bitrate) {
     if (dynamic_cast<platf::avcodec_encode_device_t *>(encode_device.get())) {
       auto avcodec_encode_device = boost::dynamic_pointer_cast<platf::avcodec_encode_device_t>(std::move(encode_device));
       return make_avcodec_encode_session(disp, encoder, config, width, height, std::move(avcodec_encode_device));
     } else if (dynamic_cast<platf::nvenc_encode_device_t *>(encode_device.get())) {
       auto nvenc_encode_device = boost::dynamic_pointer_cast<platf::nvenc_encode_device_t>(std::move(encode_device));
-      return make_nvenc_encode_session(config, std::move(nvenc_encode_device));
+      return make_nvenc_encode_session(config, std::move(nvenc_encode_device), nvenc_max_bitrate);
     } else if (dynamic_cast<platf::vt_encode_device_t *>(encode_device.get())) {
       auto vt_encode_device = boost::dynamic_pointer_cast<platf::vt_encode_device_t>(std::move(encode_device));
       return make_vt_encode_session(config, std::move(vt_encode_device));
@@ -2526,7 +2591,7 @@ namespace video {
     const encoder_t &encoder,
     stream::session_t *channel_data
   ) {
-    auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
+    auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device), config::video.max_bitrate);
     if (!session) {
       return;
     }
@@ -2767,7 +2832,7 @@ namespace video {
     }
     ctx.hdr_events->raise(std::move(hdr_info));
 
-    auto session = make_encode_session(disp, encoder, ctx.config, img.width, img.height, std::move(encode_device));
+    auto session = make_encode_session(disp, encoder, ctx.config, img.width, img.height, std::move(encode_device), config::video.max_bitrate);
     if (!session) {
       return std::nullopt;
     }
@@ -2814,13 +2879,7 @@ namespace video {
     }
 
     while (encode_session_ctx_queue.running()) {
-      // Refresh display names since a display removal might have caused the reinitialization
-      refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
-
-      // Process any pending display switch with the new list of displays
-      if (switch_display_event->peek()) {
-        display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
-      }
+      refresh_capture_target(encoder.platform_formats->dev_type, display_names, display_p, switch_display_event);
 
       // reset_display() will sleep between retries
       reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config);
@@ -2903,7 +2962,7 @@ namespace video {
             frame_timestamp = captured_image->frame_timestamp;
           }
 
-          if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp)) {
+          if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp, frame_captured)) {
             BOOST_LOG(error) << "Could not encode video packet"sv;
             ctx->shutdown_event->raise(true);
 
@@ -3126,7 +3185,8 @@ namespace video {
       return -1;
     }
 
-    auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
+    // Use the probe's fixed bitrate when checking native NVENC capabilities.
+    auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device), 0);
     if (!session) {
       return -1;
     }
@@ -3176,7 +3236,7 @@ namespace video {
    * @brief Validate encoder before it is used.
    */
   bool validate_encoder(encoder_t &encoder, bool expect_failure) {
-    const auto output_name {display_device::map_output_name(config::video.output_name)};
+    const auto output_name {capture_output_name()};
     std::shared_ptr<platf::display_t> disp;
 
     BOOST_LOG(info) << "Trying encoder ["sv << encoder.name << ']';
@@ -3373,6 +3433,41 @@ namespace video {
     return true;
   }
 
+  std::atomic_uint32_t advertised_codec_modes {SCM_H264};  ///< Complete flags from the most recent successful probe.
+
+  void publish_codec_mode_flags() {
+    uint32_t codec_mode_flags = SCM_H264;
+    if (last_encoder_probe_supported_yuv444_for_codec[0]) {
+      codec_mode_flags |= SCM_H264_HIGH8_444;
+    }
+    if (active_hevc_mode >= 2) {
+      codec_mode_flags |= SCM_HEVC;
+      if (last_encoder_probe_supported_yuv444_for_codec[1]) {
+        codec_mode_flags |= SCM_HEVC_REXT8_444;
+      }
+    }
+    if ((active_hevc_mode == 3 || active_hevc_mode == 5) && last_encoder_probe_supported_dynamic_range_for_codec[1]) {
+      codec_mode_flags |= SCM_HEVC_MAIN10;
+    }
+    if ((active_hevc_mode == 4 || active_hevc_mode == 5) && last_encoder_probe_supported_dynamic_range_yuv444_for_codec[1]) {
+      codec_mode_flags |= SCM_HEVC_REXT10_444;
+    }
+
+    if (active_av1_mode >= 2) {
+      codec_mode_flags |= SCM_AV1_MAIN8;
+      if (last_encoder_probe_supported_yuv444_for_codec[2]) {
+        codec_mode_flags |= SCM_AV1_HIGH8_444;
+      }
+    }
+    if ((active_av1_mode == 3 || active_av1_mode == 5) && last_encoder_probe_supported_dynamic_range_for_codec[2]) {
+      codec_mode_flags |= SCM_AV1_MAIN10;
+    }
+    if ((active_av1_mode == 4 || active_av1_mode == 5) && last_encoder_probe_supported_dynamic_range_yuv444_for_codec[2]) {
+      codec_mode_flags |= SCM_AV1_HIGH10_444;
+    }
+    advertised_codec_modes.store(codec_mode_flags);
+  }
+
   void reset_encoder_probe_results() {
     last_encoder_probe_supported_ref_frames_invalidation = false;
     last_encoder_probe_supported_yuv444_for_codec = {};
@@ -3554,7 +3649,7 @@ namespace video {
     }
 
     if (chosen_encoder == nullptr) {
-      const auto output_name {display_device::map_output_name(config::video.output_name)};
+      const auto output_name {capture_output_name()};
       BOOST_LOG(fatal) << "Unable to find display or encoder during startup."sv;
       if (!config::video.adapter_name.empty() || !output_name.empty()) {
         BOOST_LOG(fatal) << "Please ensure your manually chosen GPU and monitor are connected and powered on."sv;
@@ -3635,6 +3730,7 @@ namespace video {
       BOOST_LOG(debug) << "ENCODER STATUS ACTIVE_AV1_MODE: "sv << active_av1_mode;
     }
 
+    publish_codec_mode_flags();
     return 0;
   }
 

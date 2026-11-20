@@ -9,13 +9,18 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <format>
+#include <map>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <utility>
 
 // lib includes
+#include <boost/asio/post.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/context_base.hpp>
 #include <boost/property_tree/json_parser.hpp>
@@ -36,12 +41,33 @@
 #include "process.h"
 #include "rtsp.h"
 #include "string_hash.h"
+#include "super_screen_session.h"
 #include "system_tray.h"
 #include "utility.h"
 #include "uuid.h"
 #include "video.h"
 
 using namespace std::literals;
+
+/**
+ * @brief HTTPS specialization with access to the exact connection that owns a request.
+ */
+template<>
+class SimpleWeb::Server<nvhttp::SunshineHTTPS>: public SimpleWeb::ServerBase<nvhttp::SunshineHTTPS> {
+public:
+  /** @brief Take a reference to the peer certificate on this request's TLS connection. */
+  static crypto::x509_t peer_certificate(const Request &request) {
+    const auto connection = request.connection.lock();
+    if (!connection) {
+      return {};
+    }
+#if OPENSSL_VERSION_MAJOR >= 3
+    return crypto::x509_t {SSL_get1_peer_certificate(connection->socket->native_handle())};
+#else
+    return crypto::x509_t {SSL_get_peer_certificate(connection->socket->native_handle())};
+#endif
+  }
+};
 
 namespace nvhttp {
 
@@ -62,6 +88,8 @@ namespace nvhttp {
     return mutex;
   }
 
+  class stream_requests_t;  ///< Deferred GameStream work owned by the HTTPS server.
+
   /**
    * @brief HTTPS server backend that adds Sunshine's client-certificate verification.
    */
@@ -73,13 +101,17 @@ namespace nvhttp {
      * @param certification_file Path to the server certificate file.
      * @param private_key_file Path to the matching private key file.
      */
-    SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
-        ServerBase<SunshineHTTPS>::ServerBase(443) {
-      // Disabling TLS 1.0 and 1.1 (see RFC 8996)
-      context.set_options(boost::asio::ssl::context::no_tlsv1);
-      context.set_options(boost::asio::ssl::context::no_tlsv1_1);
-      context.use_certificate_chain_file(certification_file);
-      context.use_private_key_file(private_key_file, boost::asio::ssl::context::pem);
+    SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file);
+
+    /** @brief Stop deferred work while the base server and its response executor still exist. */
+    ~SunshineHTTPSServer() override;
+
+    /** @brief Install the runtime display endpoint for the given stream registry. */
+    void install_screen_route(super_screen::sessions_t &sessions, std::function<std::string(const std::shared_ptr<Request> &)> resolve_identity);
+
+    /** @brief Access the deferred streaming requests owned by this HTTPS server. */
+    stream_requests_t &stream_requests() {
+      return *stream_requests_;
     }
 
     std::function<int(SSL *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
@@ -155,6 +187,9 @@ namespace nvhttp {
         }
       });
     }
+
+  private:
+    std::unique_ptr<stream_requests_t> stream_requests_;  ///< Deferred work whose completion uses this connection executor.
   };
 
   /**
@@ -208,10 +243,6 @@ namespace nvhttp {
 
   client_t client_root;  ///< In-memory representation of the paired-client database.
   std::atomic<uint32_t> session_id_counter;  ///< Monotonic counter used to allocate GameStream session IDs.
-
-  // Set by TLS verify callback, read by launch/resume handler (single-threaded HTTPS server)
-  std::string last_verified_client_cert;  ///< Last client certificate accepted by the TLS verify callback.  // NOSONAR(cpp:S5421): intentionally mutable global
-  std::string last_verified_client_name;  ///< Friendly name of last client certificate accepted by the TLS verify callback. // NOSONAR(cpp:S5421): intentionally mutable global
 
   /**
    * @brief Case-insensitive map used for HTTP headers and query parameters.
@@ -339,20 +370,20 @@ namespace nvhttp {
    * @brief Check whether a certificate exactly matches an enabled paired-client record.
    *
    * @param certificate Parsed client certificate to compare by canonical X.509 identity.
-   * @return `true` only when exactly one matching paired-client record is enabled.
+   * @return The matching record only when exactly one paired identity is enabled.
    * @note The caller must hold `client_auth_mutex()`.
    */
-  bool is_client_enabled(const X509 *certificate) {
-    bool matched = false;
+  const named_cert_t *enabled_client(const X509 *certificate) {
+    const named_cert_t *matched = nullptr;
     for (const auto &named_cert : client_root.named_devices) {
       if (auto stored_certificate = crypto::x509(named_cert.cert); !stored_certificate || X509_cmp(stored_certificate.get(), certificate) != 0) {
         continue;
       }
 
       if (matched || !named_cert.enabled) {
-        return false;
+        return nullptr;
       }
-      matched = true;
+      matched = &named_cert;
     }
     return matched;
   }
@@ -368,7 +399,7 @@ namespace nvhttp {
     if (const auto verification_error = cert_chain.verify(certificate); verification_error) {
       return verification_error;
     }
-    return is_client_enabled(certificate) ? nullptr : "Client certificate identity is not enabled";
+    return enabled_client(certificate) ? nullptr : "Client certificate identity is not enabled";
   }
 
   /**
@@ -478,13 +509,229 @@ namespace nvhttp {
   }
 
   /**
+   * @brief Resolve the enabled paired identity of this request, including HTTP keep-alive requests.
+   */
+  std::pair<std::string, std::string> request_identity(const req_https_t &request) {
+    auto certificate = SimpleWeb::Server<SunshineHTTPS>::peer_certificate(*request);
+    std::lock_guard lock {client_auth_mutex()};
+    if (const auto *client = certificate ? enabled_client(certificate.get()) : nullptr) {
+      return {crypto::pem(certificate), client->name};
+    }
+    return {};
+  }
+
+  /** @brief Reserve the stream generation and prepare any requested exclusive display. */
+  super_screen::result_t prepare_screen(const args_t &args, rtsp_stream::launch_session_t &session) {
+    std::optional<super_screen::request_t> settings;
+    const auto parsed = super_screen::parse(args, false, settings);
+    if (parsed.code != 200) {
+      return parsed;
+    }
+    session.super_screen_launch = settings.has_value();
+    return super_screen::sessions().begin(session.id, session.client_cert, settings);
+  }
+
+  /** @brief Complete a GameStream XML response on the HTTPS event thread. */
+  void write_stream_result(const resp_https_t &response, const char *element, const super_screen::result_t &result) {
+    pt::ptree tree;
+    tree.put("root.<xmlattr>.status_code", result.code);
+    if (*result.message) {
+      tree.put("root.<xmlattr>.status_message", result.message);
+    }
+    tree.put(element, result.code == 200 ? 1 : 0);
+    std::ostringstream data;
+    pt::write_xml(data, tree);
+    response->write(data.str());
+    response->close_connection_after_response = true;
+  }
+
+  /** @brief Finish application and ordinary display cleanup after the streams have stopped. */
+  void finish_cancel();
+
+  /** @brief Run display changes and stream teardown separately from the HTTPS event loop. */
+  class stream_requests_t {
+  public:
+    /** @brief Start a worker for the latest admitted display request. */
+    stream_requests_t(super_screen::sessions_t &sessions, const std::shared_ptr<SimpleWeb::io_context> &executor, std::shared_ptr<SimpleWeb::ScopeRunner> handler_scope):
+        sessions_(sessions),
+        executor_(executor),
+        handler_scope_(std::move(handler_scope)),
+        update_worker_([this](std::stop_token stop) {
+          run_updates(stop);
+        }) {
+    }
+
+    /** @brief Cancel display work and release responses before the server destroys its Asio context. */
+    ~stream_requests_t() {
+      for (const auto &[id, pending] : updates_) {
+        sessions_.cancel_update(pending.ticket);
+      }
+      update_worker_.request_stop();
+      update_worker_.join();
+      if (cancel_worker_.joinable()) {
+        cancel_worker_.join();
+      }
+    }
+
+    /** @brief Admit a display request on HTTPS and replace any superseded job waiting for the worker. */
+    void update(resp_https_t response, const req_https_t &request, const std::function<std::string(const req_https_t &)> &resolve_identity) {
+      if (cancelling()) {
+        write_stream_result(response, "root.superscreen", {409, "A cancellation is in progress"});
+        return;
+      }
+      std::optional<super_screen::request_t> settings;
+      auto result = super_screen::parse(request->parse_query_string(), true, settings);
+      super_screen::sessions_t::update_ticket_t ticket;
+      if (result.code == 200) {
+        result = sessions_.prepare_update(resolve_identity(request), settings, ticket);
+      }
+      if (result.code != 200) {
+        write_stream_result(response, "root.superscreen", result);
+        return;
+      }
+
+      const auto id = ++next_update_id_;
+      updates_.emplace(id, pending_update_t {ticket, std::move(response)});
+      std::optional<update_job_t> replaced;
+      {
+        std::lock_guard lock {queue_mutex_};
+        replaced = std::exchange(queued_update_, update_job_t {id, ticket});
+      }
+      queue_ready_.notify_one();
+      if (replaced) {
+        complete_update(replaced->id, {409, "Super screen request was superseded"});
+      }
+    }
+
+    /** @brief Stop streams on a separate worker so cancellation can interrupt a display change. */
+    void cancel(resp_https_t response, std::function<void()> stop_streams = rtsp_stream::terminate_sessions, std::function<void()> finish = finish_cancel) {
+      if (cancel_response_) {
+        write_stream_result(response, "root.cancel", {409, "A cancellation is already in progress"});
+        return;
+      }
+      cancel_worker_ = std::jthread([this, executor = executor_, stop_streams = std::move(stop_streams), finish = std::move(finish)] {
+        platf::set_thread_name("nvhttp::cancel");
+        super_screen::result_t result;
+        try {
+          stop_streams();
+        } catch (const std::exception &e) {
+          BOOST_LOG(error) << "Could not stop streaming sessions: " << e.what();
+          result = {500, "Failed to stop streaming sessions"};
+        }
+        boost::asio::post(*executor, [this, scope = handler_scope_, result, finish = std::move(finish)]() mutable {
+          if (auto lock = scope->continue_lock()) {
+            auto response = std::move(cancel_response_);
+            if (result.code == 200) {
+              try {
+                finish();
+              } catch (const std::exception &e) {
+                BOOST_LOG(error) << "Could not finish stream cancellation: " << e.what();
+                result = {500, "Failed to finish stream cancellation"};
+              }
+            }
+            write_stream_result(response, "root.cancel", result);
+          }
+        });
+      });
+      cancel_response_ = std::move(response);
+    }
+
+    /** @brief Check whether a cancellation is still draining sessions before app cleanup. */
+    bool cancelling() const {
+      return static_cast<bool>(cancel_response_);
+    }
+
+  private:
+    /** @brief An admitted update passed to the display worker. */
+    struct update_job_t {
+      std::uint64_t id;  ///< HTTP response identifier.
+      super_screen::sessions_t::update_ticket_t ticket;  ///< Exact stream generation and update intent.
+    };
+
+    /** @brief State kept on HTTPS until a runtime display reply is ready. */
+    struct pending_update_t {
+      super_screen::sessions_t::update_ticket_t ticket;  ///< Cancels this intent when HTTPS shuts down.
+      resp_https_t response;  ///< Held on the HTTPS event loop side until the worker reports the result.
+    };
+
+    /** @brief Send the result for the original TLS request and release its response. */
+    void complete_update(std::uint64_t id, const super_screen::result_t &result) {
+      auto pending = updates_.extract(id);
+      write_stream_result(pending.mapped().response, "root.superscreen", result);
+    }
+
+    /** @brief Execute the newest queued intent and return its result to HTTPS. */
+    void run_updates(std::stop_token stop) {
+      platf::set_thread_name("nvhttp::screen");
+      while (!stop.stop_requested()) {
+        std::unique_lock lock {queue_mutex_};
+        if (!queue_ready_.wait(lock, stop, [this] {
+              return queued_update_.has_value();
+            }) ||
+            stop.stop_requested()) {
+          return;
+        }
+        const auto job = *std::exchange(queued_update_, std::nullopt);
+        lock.unlock();
+
+        super_screen::result_t result;
+        try {
+          result = sessions_.execute_update(job.ticket);
+        } catch (const std::exception &e) {
+          sessions_.cancel_update(job.ticket);
+          BOOST_LOG(error) << "Could not finish super screen request: " << e.what();
+          result = {500, "Failed to process super screen request"};
+        }
+        boost::asio::post(*executor_, [this, scope = handler_scope_, id = job.id, result] {
+          if (auto lock = scope->continue_lock()) {
+            complete_update(id, result);
+          }
+        });
+      }
+    }
+
+    super_screen::sessions_t &sessions_;  ///< Shared stream generation registry.
+    const std::shared_ptr<SimpleWeb::io_context> &executor_;  ///< Asio context initialized by the base HTTPS server.
+    std::shared_ptr<SimpleWeb::ScopeRunner> handler_scope_;  ///< Guards deferred callbacks against server destruction.
+    std::uint64_t next_update_id_ = 0;  ///< Identifier for each reply awaiting a display result.
+    std::map<std::uint64_t, pending_update_t> updates_;  ///< Runtime display replies owned by the event loop.
+    resp_https_t cancel_response_;  ///< Cancellation reply owned by the event loop.
+    std::mutex queue_mutex_;  ///< Protects the job waiting to run.
+    std::condition_variable_any queue_ready_;  ///< Wakes the display worker on submission and shutdown.
+    std::optional<update_job_t> queued_update_;  ///< Most recent update waiting for the display worker.
+    std::jthread update_worker_;  ///< Serializes runtime display mutations.
+    std::jthread cancel_worker_;  ///< Drains stopped streams even while an update is running.
+  };
+
+  SunshineHTTPSServer::SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
+      ServerBase<SunshineHTTPS>::ServerBase(443) {
+    // Disabling TLS 1.0 and 1.1 (see RFC 8996)
+    context.set_options(boost::asio::ssl::context::no_tlsv1);
+    context.set_options(boost::asio::ssl::context::no_tlsv1_1);
+    context.use_certificate_chain_file(certification_file);
+    context.use_private_key_file(private_key_file, boost::asio::ssl::context::pem);
+  }
+
+  SunshineHTTPSServer::~SunshineHTTPSServer() {
+    handler_runner->stop();
+  }
+
+  void SunshineHTTPSServer::install_screen_route(super_screen::sessions_t &sessions, std::function<std::string(const req_https_t &)> resolve_identity) {
+    stream_requests_ = std::make_unique<stream_requests_t>(sessions, io_service, handler_runner);
+    resource["^/superscreen$"]["GET"] = [this, resolve_identity = std::move(resolve_identity)](auto response, auto request) {
+      stream_requests().update(std::move(response), request, resolve_identity);
+    };
+  }
+
+  /**
    * @brief Create launch session.
    *
    * @param host_audio Host audio.
    * @param args Arguments forwarded to the callable or parser.
+   * @param request HTTPS request providing the verified client identity.
    * @return Constructed launch session object.
    */
-  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args) {
+  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args, const req_https_t &request) {
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 
     launch_session->id = ++session_id_counter;
@@ -493,6 +740,7 @@ namespace nvhttp {
     std::copy(rikey.cbegin(), rikey.cend(), std::back_inserter(launch_session->gcm_key));
 
     launch_session->host_audio = host_audio;
+    launch_session->mute_host_audio_on_exit = get_arg(args, "muteHostAudioOnExit", "0") == "1";
     auto mode = std::stringstream(get_arg(args, "mode", "0x0x0"));
     // Split mode by the char "x", to populate width/height/fps
     int x = 0;
@@ -532,8 +780,7 @@ namespace nvhttp {
       launch_session->rtsp_iv_counter = 0;
     }
     launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
-    launch_session->client_cert = last_verified_client_cert;
-    launch_session->client_name = last_verified_client_name;
+    std::tie(launch_session->client_cert, launch_session->client_name) = request_identity(request);
 
     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
     std::array<unsigned char, 8> raw_payload;
@@ -1205,36 +1452,7 @@ namespace nvhttp {
   }
 
   uint32_t get_codec_mode_flags() {
-    uint32_t codec_mode_flags = SCM_H264;
-    if (video::last_encoder_probe_supported_yuv444_for_codec[0]) {
-      codec_mode_flags |= SCM_H264_HIGH8_444;
-    }
-    if (video::active_hevc_mode >= 2) {
-      codec_mode_flags |= SCM_HEVC;
-      if (video::last_encoder_probe_supported_yuv444_for_codec[1]) {
-        codec_mode_flags |= SCM_HEVC_REXT8_444;
-      }
-    }
-    if ((video::active_hevc_mode == 3 || video::active_hevc_mode == 5) && video::last_encoder_probe_supported_dynamic_range_for_codec[1]) {
-      codec_mode_flags |= SCM_HEVC_MAIN10;
-    }
-    if ((video::active_hevc_mode == 4 || video::active_hevc_mode == 5) && video::last_encoder_probe_supported_dynamic_range_yuv444_for_codec[1]) {
-      codec_mode_flags |= SCM_HEVC_REXT10_444;
-    }
-
-    if (video::active_av1_mode >= 2) {
-      codec_mode_flags |= SCM_AV1_MAIN8;
-      if (video::last_encoder_probe_supported_yuv444_for_codec[2]) {
-        codec_mode_flags |= SCM_AV1_HIGH8_444;
-      }
-    }
-    if ((video::active_av1_mode == 3 || video::active_av1_mode == 5) && video::last_encoder_probe_supported_dynamic_range_for_codec[2]) {
-      codec_mode_flags |= SCM_AV1_MAIN10;
-    }
-    if ((video::active_av1_mode == 4 || video::active_av1_mode == 5) && video::last_encoder_probe_supported_dynamic_range_yuv444_for_codec[2]) {
-      codec_mode_flags |= SCM_AV1_HIGH10_444;
-    }
-    return codec_mode_flags;
+    return video::advertised_codec_modes.load();
   }
 
   /**
@@ -1266,10 +1484,19 @@ namespace nvhttp {
 
     tree.put("root.appversion", VERSION);
     tree.put("root.GfeVersion", GFE_VERSION);
+#ifdef _WIN32
+    if (config::audio.stream && !config::audio.external_audio) {
+      tree.put("root.SunshineAudioExitVersion", 1);
+    }
+#endif
+    if (super_screen::backend::available()) {
+      tree.put("root.SunshineSuperScreenVersion", 1);
+    }
     tree.put("root.uniqueid", http::unique_id);
     tree.put("root.HttpsPort", net::map_port(PORT_HTTPS));
     tree.put("root.ExternalPort", net::map_port(PORT_HTTP));
-    tree.put("root.MaxLumaPixelsHEVC", video::active_hevc_mode > 1 ? "1869449984" : "0");
+    const auto codec_mode_flags = get_codec_mode_flags();
+    tree.put("root.MaxLumaPixelsHEVC", (codec_mode_flags & SCM_HEVC) ? "1869449984" : "0");
 
     // Only include the MAC address for requests sent from paired clients over HTTPS.
     // For HTTP requests, use a placeholder MAC address that Moonlight knows to ignore.
@@ -1294,7 +1521,6 @@ namespace nvhttp {
       tree.put("root.LocalIP", net::addr_to_normalized_string(local_endpoint.address()));
     }
 
-    const uint32_t codec_mode_flags = get_codec_mode_flags();
     tree.put("root.ServerCodecModeSupport", codec_mode_flags);
 
     if (!config::nvhttp.external_ip.empty()) {
@@ -1351,10 +1577,11 @@ namespace nvhttp {
 
     apps.put("<xmlattr>.status_code", 200);
 
+    const auto codec_flags = get_codec_mode_flags();
     for (auto &proc : proc::proc.get_apps()) {
       pt::ptree app;
 
-      app.put("IsHdrSupported"s, video::active_hevc_mode >= 3 ? 1 : 0);
+      app.put("IsHdrSupported"s, (codec_flags & (SCM_HEVC_MAIN10 | SCM_HEVC_REXT10_444 | SCM_AV1_MAIN10 | SCM_AV1_HIGH10_444)) ? 1 : 0);
       app.put("AppTitle"s, proc.name);
       app.put("ID", proc.id);
 
@@ -1366,11 +1593,17 @@ namespace nvhttp {
    * @brief Launch the requested application for a GameStream session.
    *
    * @param host_audio Host audio.
+   * @param cancelling Whether a cancellation is draining a previous stream.
    * @param response HTTP response object to populate.
    * @param request HTTP request data from the client.
    */
-  void launch(bool &host_audio, resp_https_t response, req_https_t request) {
+  void launch(bool &host_audio, bool cancelling, resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
+
+    if (cancelling) {
+      write_stream_result(response, "root.gamesession", {409, "A cancellation is in progress"});
+      return;
+    }
 
     pt::ptree tree;
     bool revert_display_configuration {false};
@@ -1406,6 +1639,14 @@ namespace nvhttp {
 
     auto appid = util::from_view(get_arg(args, "appid"));
 
+    const auto active_sessions = rtsp_stream::session_count_for_launch();
+    if (!active_sessions) {
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", 409);
+      tree.put("root.<xmlattr>.status_message", "The previous stream is still stopping");
+      return;
+    }
+
     auto current_appid = proc::proc.running();
     if (current_appid > 0) {
       tree.put("root.resume", 0);
@@ -1416,16 +1657,30 @@ namespace nvhttp {
     }
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    auto launch_session = make_launch_session(host_audio, args);
+    const bool no_active_sessions = *active_sessions == 0;
+    auto launch_session = make_launch_session(host_audio, args, request);
 
-    if (rtsp_stream::session_count() == 0) {
+    const auto prepared = prepare_screen(args, *launch_session);
+    if (prepared.code != 200) {
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", prepared.code);
+      tree.put("root.<xmlattr>.status_message", prepared.message);
+      return;
+    }
+    auto release_screen = util::fail_guard([&]() {
+      super_screen::sessions().end(launch_session->id);
+    });
+
+    if (no_active_sessions) {
       // The display should be restored in case something fails as there are no other sessions.
-      revert_display_configuration = true;
+      revert_display_configuration = !launch_session->super_screen_launch;
 
       // We want to prepare display only if there are no active sessions at
       // the moment. This should be done before probing encoders as it could
       // change the active displays.
-      display_device::configure_display(config::video, *launch_session);
+      if (!launch_session->super_screen_launch) {
+        display_device::configure_display(config::video, *launch_session);
+      }
 
       // Probe encoders again before streaming to ensure our chosen
       // encoder matches the active GPU (which could have changed
@@ -1462,6 +1717,14 @@ namespace nvhttp {
       }
     }
 
+    if (!rtsp_stream::launch_session_raise(launch_session)) {
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", 409);
+      tree.put("root.<xmlattr>.status_message", "An RTSP launch is already pending");
+      return;
+    }
+    release_screen.disable();
+
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
       "root.sessionUrl0",
@@ -1474,8 +1737,6 @@ namespace nvhttp {
     );
     tree.put("root.gamesession", 1);
 
-    rtsp_stream::launch_session_raise(launch_session);
-
     // Stream was started successfully, we will revert the config when the app or session terminates
     revert_display_configuration = false;
   }
@@ -1484,11 +1745,17 @@ namespace nvhttp {
    * @brief Resume an existing GameStream session.
    *
    * @param host_audio Host audio.
+   * @param cancelling Whether a cancellation is draining a previous stream.
    * @param response HTTP response object to populate.
    * @param request HTTP request data from the client.
    */
-  void resume(bool &host_audio, resp_https_t response, req_https_t request) {
+  void resume(bool &host_audio, bool cancelling, resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
+
+    if (cancelling) {
+      write_stream_result(response, "root.resume", {409, "A cancellation is in progress"});
+      return;
+    }
 
     pt::ptree tree;
     auto g = util::fail_guard([&]() {
@@ -1502,6 +1769,14 @@ namespace nvhttp {
       response->write(data.str());
       response->close_connection_after_response = true;
     });
+
+    const auto active_sessions = rtsp_stream::session_count_for_launch();
+    if (!active_sessions) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 409);
+      tree.put("root.<xmlattr>.status_message", "The previous stream is still stopping");
+      return;
+    }
 
     auto current_appid = proc::proc.running();
     if (current_appid == 0) {
@@ -1527,17 +1802,30 @@ namespace nvhttp {
     // Newer Moonlight clients send localAudioPlayMode on /resume too,
     // so we should use it if it's present in the args and there are
     // no active sessions we could be interfering with.
-    const bool no_active_sessions {rtsp_stream::session_count() == 0};
+    const bool no_active_sessions {*active_sessions == 0};
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
-    const auto launch_session = make_launch_session(host_audio, args);
+    const auto launch_session = make_launch_session(host_audio, args, request);
+
+    const auto prepared = prepare_screen(args, *launch_session);
+    if (prepared.code != 200) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", prepared.code);
+      tree.put("root.<xmlattr>.status_message", prepared.message);
+      return;
+    }
+    auto release_screen = util::fail_guard([&]() {
+      super_screen::sessions().end(launch_session->id);
+    });
 
     if (no_active_sessions) {
       // We want to prepare display only if there are no active sessions at
       // the moment. This should be done before probing encoders as it could
       // change the active displays.
-      display_device::configure_display(config::video, *launch_session);
+      if (!launch_session->super_screen_launch) {
+        display_device::configure_display(config::video, *launch_session);
+      }
 
       // Probe encoders again before streaming to ensure our chosen
       // encoder matches the active GPU (which could have changed
@@ -1563,6 +1851,14 @@ namespace nvhttp {
       return;
     }
 
+    if (!rtsp_stream::launch_session_raise(launch_session)) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 409);
+      tree.put("root.<xmlattr>.status_message", "An RTSP launch is already pending");
+      return;
+    }
+    release_screen.disable();
+
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
       "root.sessionUrl0",
@@ -1574,33 +1870,9 @@ namespace nvhttp {
       )
     );
     tree.put("root.resume", 1);
-
-    rtsp_stream::launch_session_raise(launch_session);
   }
 
-  /**
-   * @brief Check whether cel.
-   *
-   * @param response HTTP response object to populate.
-   * @param request HTTP request data from the client.
-   */
-  void cancel(resp_https_t response, req_https_t request) {
-    print_req<SunshineHTTPS>(request);
-
-    pt::ptree tree;
-    auto g = util::fail_guard([&tree, &response]() {
-      std::ostringstream data;
-
-      pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
-    });
-
-    tree.put("root.cancel", 1);
-    tree.put("root.<xmlattr>.status_code", 200);
-
-    rtsp_stream::terminate_sessions();
-
+  void finish_cancel() {
     if (proc::proc.running() > 0) {
       proc::proc.terminate();
     }
@@ -1632,15 +1904,6 @@ namespace nvhttp {
     conf_intern.pkey = pkey;
     conf_intern.servercert = cert;
   }
-
-  /**
-   * @brief Check whether a paired client certificate is allowed to connect and retrieve its friendly name.
-   *
-   * @param cert_pem PEM-encoded client certificate to look up.
-   * @return Pair of (bool enabled, string name) where "enabled" is True when the client certificate belongs to an
-             enabled device and "name" is the friendly client name set during pairing.
-   */
-  std::pair<bool, std::string> get_client_status(const std::string_view cert_pem);
 
   void start() {
     platf::set_thread_name("nvhttp");
@@ -1699,16 +1962,6 @@ namespace nvhttp {
         return verified;
       }
 
-      // Check if this client is enabled
-      auto pem = crypto::pem(x509);
-      auto [enabled, client_name] = get_client_status(pem);
-      if (!enabled) {
-        BOOST_LOG(info) << "Client is disabled -- denied"sv;
-        return verified;
-      }
-
-      last_verified_client_cert = pem;
-      last_verified_client_name = client_name;
       verified = 1;
 
       return verified;
@@ -1736,13 +1989,19 @@ namespace nvhttp {
     };
     https_server.resource["^/applist$"]["GET"] = applist;
     https_server.resource["^/appasset$"]["GET"] = appasset;
-    https_server.resource["^/launch$"]["GET"] = [&host_audio](auto resp, auto req) {
-      launch(host_audio, resp, req);
+    https_server.install_screen_route(super_screen::sessions(), [](const auto &request) {
+      return request_identity(request).first;
+    });
+    https_server.resource["^/launch$"]["GET"] = [&host_audio, &https_server](auto resp, auto req) {
+      launch(host_audio, https_server.stream_requests().cancelling(), resp, req);
     };
-    https_server.resource["^/resume$"]["GET"] = [&host_audio](auto resp, auto req) {
-      resume(host_audio, resp, req);
+    https_server.resource["^/resume$"]["GET"] = [&host_audio, &https_server](auto resp, auto req) {
+      resume(host_audio, https_server.stream_requests().cancelling(), resp, req);
     };
-    https_server.resource["^/cancel$"]["GET"] = cancel;
+    https_server.resource["^/cancel$"]["GET"] = [&https_server](auto resp, auto req) {
+      print_req<SunshineHTTPS>(req);
+      https_server.stream_requests().cancel(std::move(resp));
+    };
 
     https_server.config.reuse_address = true;
     https_server.config.address = net::get_bind_address(address_family);
@@ -1762,7 +2021,11 @@ namespace nvhttp {
       try {
         std::string name = "nvhttp::" + std::to_string(web_server->config.port);
         platf::set_thread_name(name);
-        web_server->start();
+        web_server->start([&shutdown_event, web_server](unsigned short) {
+          if (shutdown_event->peek()) {
+            web_server->stop();
+          }
+        });
       } catch (boost::system::system_error &err) {
         // It's possible the exception gets thrown after calling http_server->stop() from a different thread
         if (shutdown_event->peek()) {
@@ -1837,25 +2100,13 @@ namespace nvhttp {
     return {};
   }
 
-  /**
-   * @brief Check whether a paired client certificate is allowed to connect and return its friendly name.
-   */
-  std::pair<bool, std::string> get_client_status(const std::string_view cert_pem) {
-    const client_t &client = client_root;
-    for (const auto &named_cert : client.named_devices) {
-      if (named_cert.cert == cert_pem) {
-        return {named_cert.enabled, named_cert.name};
-      }
-    }
-    return {true, {}};
-  }
-
 #ifdef SUNSHINE_TESTS
   namespace test_support {
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
       const std::string &certificate_file,
       const std::string &private_key_file,
-      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope
+      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
+      std::function<void(std::string)> observe_identity
     ) {
       /**
        * @brief Expose the production HTTPS handler scope to lifetime regression tests.
@@ -1868,7 +2119,32 @@ namespace nvhttp {
 
       auto server = std::make_unique<test_https_server_t>(certificate_file, private_key_file);
       handler_scope = server->handler_runner;
+      if (observe_identity) {
+        server->verify = [](SSL *) {
+          return 1;
+        };
+        server->resource["^/identity$"]["GET"] = [observe_identity = std::move(observe_identity)](auto response, auto request) {
+          observe_identity(request_identity(request).second);
+          response->write("ok");
+        };
+      }
       return server;
+    }
+
+    void install_screen_route(
+      SimpleWeb::ServerBase<SunshineHTTPS> &server,
+      super_screen::sessions_t &sessions,
+      std::string identity,
+      std::function<void()> stop_streams,
+      std::function<void()> finish_cancel
+    ) {
+      auto &https_server = static_cast<SunshineHTTPSServer &>(server);
+      https_server.install_screen_route(sessions, [identity = std::move(identity)](const auto &) {
+        return identity;
+      });
+      https_server.resource["^/cancel$"]["GET"] = [&https_server, stop_streams = std::move(stop_streams), finish_cancel = std::move(finish_cancel)](auto response, auto) {
+        https_server.stream_requests().cancel(std::move(response), stop_streams, finish_cancel);
+      };
     }
 
     void pair_http(
