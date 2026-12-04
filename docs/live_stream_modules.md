@@ -190,3 +190,13 @@ request does not prove a resend caused recovery. Use the latest client_repair
 entry per diagnostic window or the Moonlight repair session log. Compare deltas
 within one connection only. Client deadlines and host pacing budgets exclude
 unrelated network, scheduling, decoding and display latency.
+
+The Responsive preset scales with the negotiated frame interval, packet count,
+configured parity base and measured demand. At full video load it targets about
+60% of the configured base parity percentage before client minima and rounding.
+Its 3 ms host pacing ceiling is independent of frame rate and the Android
+12.2.17 repair deadline of min(RTT + 12 ms, 42 ms). These are waiting budgets,
+not a cap on input-to-display latency. Android 12.2.17 uses separate reliable
+first-request and retry channels to avoid local throttling of repair feedback.
+Both use the same 0x5511 payload. Delivery of repair requests cannot guarantee
+video delivery through a receive outage longer than the deadline.

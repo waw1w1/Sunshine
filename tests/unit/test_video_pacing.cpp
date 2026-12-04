@@ -6,12 +6,66 @@
 // test includes
 #include "../tests_common.h"
 
+// standard includes
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+
 // local includes
 #include "src/stream_adaptation.h"
 #include "src/thread_safe.h"
 #include "src/video_pacing.h"
 
 using namespace std::chrono_literals;
+
+TEST(VideoPacing, ResponsivePresetScalesAcrossFrameRatesBitratesPacketSizesAndRtt) {
+  stream::live::registry_t registry;
+  ASSERT_TRUE(registry.refresh(std::filesystem::path(SUNSHINE_SOURCE_DIR) / "tools" / "responsive.live"));
+  const auto policy = registry.current();
+  using clock = stream::adaptation_t::clock;
+  const auto now = clock::time_point {10s};
+  for (double fps : {24.0, 30.0, 59.94, 60.0, 90.0, 120.0, 144.0, 240.0}) {
+    for (int kbps : {3000, 10000, 35000, 45000, 100000}) {
+      for (int base : {0, 10, 20, 40}) {
+        for (unsigned block : {512u, 1024u, 1408u}) {
+          for (unsigned rtt : {3u, 24u, 90u}) {
+            stream::adaptation_t controller;
+            const auto bytes = static_cast<size_t>(kbps * 125 / fps);
+            controller.rtt(rtt);
+            controller.observe(now, false);
+            controller.demand(now, 0, kbps);
+            for (int i = 1; i <= 8; ++i) {
+              controller.demand(now + 125ms * i, 0, kbps);
+            }
+            const auto light = controller.decide(*policy, base, false, bytes, block, 2);
+            controller.resent(kbps * 32);
+            controller.demand(now + 1125ms, bytes, kbps);
+            controller.rtt(rtt + 20);
+            controller.observe(now + 1125ms, true);
+            const auto busy = controller.decide(*policy, base, true, bytes, block, 2);
+            EXPECT_GT(busy.load, light.load);
+            EXPECT_GT(busy.busy, light.busy);
+            EXPECT_LE(busy.percentage, light.percentage);
+            EXPECT_LE(light.percentage, base ? base + 40 : 0);
+            EXPECT_GE(busy.percentage, base / 2);
+            for (auto applied : {light, busy}) {
+              const auto automatic = stream::video_pacing_t::spread(fps, bytes, kbps, applied.strength * 0.72);
+              const auto packets = (bytes + block - 1) / block + applied.parity;
+              const auto cap = std::min(64u, 65536u / block);
+              const auto [spread, batch] = policy->plan(fps, kbps, bytes, packets, 0, automatic, cap);
+              EXPECT_GT(spread, 0us);
+              EXPECT_LE(spread, 3ms);
+              EXPECT_LE(spread.count(), std::round(720000 / fps));
+              EXPECT_GE(batch, 1u);
+              EXPECT_LE(batch, cap);
+            }
+          }
+        }
+      }
+    }
+  }
+}
 
 TEST(VideoPacing, RespondsToLossAndDecaysGradually) {
   stream::video_pacing_t pacing;
