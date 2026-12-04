@@ -25,6 +25,7 @@
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
+#include "live_modules.h"
 #include "logging.h"
 #include "network.h"
 #include "platform/common.h"
@@ -37,6 +38,7 @@
 #include "system_tray.h"
 #include "thread_safe.h"
 #include "utility.h"
+#include "video_pacing.h"
 
 constexpr int IDX_START_A = 0;  ///< Control-stream message index for the first stream-start packet.
 constexpr int IDX_START_B = 1;  ///< Control-stream message index for the second stream-start packet.
@@ -501,6 +503,7 @@ namespace stream {
    * @brief Runtime state for one audio/video streaming session.
    */
   struct session_t {
+    video_pacing_t pacing;  ///< Independent video pacing for this client.
     config_t config;  ///< Stream or encoder configuration captured for the worker.
     std::shared_ptr<diagnostics::session_t> diagnostics;  ///< Rolling host and client feedback measurements for this stream.
 
@@ -1253,11 +1256,13 @@ namespace stream {
 
     // The same type is used in the opposite direction for RGB LED feedback.
     server->map(SS_FRAME_FEC_PTYPE, [](session_t *session, const std::string_view &payload) {
-      if (!session->diagnostics) {
-        return;
-      }
       if (const auto evidence = session->control.client_fec_feedback.accept(payload)) {
-        session->diagnostics->record_client_fec_block(evidence->missing_data_packets, evidence->insufficient_shards);
+        if (evidence->missing_data_packets) {
+          session->pacing.report(evidence->insufficient_shards);
+        }
+        if (session->diagnostics) {
+          session->diagnostics->record_client_fec_block(evidence->missing_data_packets, evidence->insufficient_shards);
+        }
       }
     });
 
@@ -1711,6 +1716,7 @@ namespace stream {
       return;
     }
 
+    BOOST_LOG(info) << "Video sender live modules: " << live::registry.current()->version;
     auto ratecontrol_next_frame_start = std::chrono::steady_clock::now();
 
     while (auto packet = packets->pop()) {
@@ -1823,6 +1829,8 @@ namespace stream {
       }
 
       std::optional<diagnostics::clock::time_point> last_send;
+      diagnostics::pacing_sample_t pacing;
+      pacing.modules = live::registry.current();
       bool send_failed = false;
       try {
         // Use around 80% of 1Gbps          1Gbps            percent    ms     packet      byte
@@ -1837,6 +1845,20 @@ namespace stream {
         // unusually small packet size.
         // Generic Segmentation Offload on Linux can't do more than 64.
         send_batch_size = std::min<size_t>(64, send_batch_size);
+
+        const auto &monitor = session->config.monitor;
+        const auto fps = monitor.framerateX100 > 0 ? monitor.framerateX100 / 100.0 : monitor.framerate;
+        const auto automatic = session->pacing.window(dequeued, fps, packet->data_size(), monitor.bitrate);
+        pacing.level = pacing.modules->budget ? session->pacing.strength() : 0;
+        const auto origin = packet->encoded_at.value_or(dequeued);
+        size_t total_packets = 0;
+        for (auto it = fec_blocks_begin; it != fec_blocks_end; ++it) {
+          const auto data = (it->size() + blocksize - 1) / blocksize;
+          total_packets += data + (fecPercentage ? std::max<size_t>((data * fecPercentage + 99) / 100, session->config.minRequiredFecPackets) : 0);
+        }
+        const auto [budget, batch] = pacing.modules->plan(fps, monitor.bitrate, packet->data_size(), total_packets, pacing.level, automatic, send_batch_size);
+        pacing.budget = budget;
+        send_batch_size = batch;
 
         // Don't ignore the last ratecontrol group of the previous frame
         auto ratecontrol_frame_start = std::max(ratecontrol_next_frame_start, std::chrono::steady_clock::now());
@@ -1952,6 +1974,23 @@ namespace stream {
                 ratecontrol_group_packets_sent = 0;
               }
 
+              // Keep the original gigabit guard. Additional deadlines expire with this frame.
+              const auto target = origin + video_pacing_t::offset(budget, ratecontrol_frame_packets_sent, total_packets);
+              const auto current = std::chrono::steady_clock::now();
+              ++pacing.batches;
+              if (current < target) {
+                if (packets->peek()) {
+                  ++pacing.skipped;
+                } else {
+                  const auto before = diagnostics::clock::now();
+                  if (before < target) {
+                    timer->sleep_for(target - before);
+                    pacing.waited += diagnostics::clock::now() - before;
+                    ++pacing.sleeps;
+                  }
+                }
+              }
+
               size_t current_batch_size = x - next_shard_to_send + 1;
               batch_info.block_offset = next_shard_to_send;
               batch_info.block_count = current_batch_size;
@@ -2006,7 +2045,7 @@ namespace stream {
         frame_network_latency_logger.second_point_now_and_log();
       } catch (const std::exception &e) {
         if (packet_diagnostics) {
-          packet_diagnostics->record_send(frame_index, dequeued, last_send, true);
+          packet_diagnostics->record_send(frame_index, dequeued, last_send, true, diagnostics::clock::now(), pacing);
         }
         BOOST_LOG(error) << "Broadcast video failed "sv << e.what();
         std::this_thread::sleep_for(100ms);
@@ -2014,7 +2053,7 @@ namespace stream {
       }
 
       if (packet_diagnostics) {
-        packet_diagnostics->record_send(frame_index, dequeued, last_send, send_failed);
+        packet_diagnostics->record_send(frame_index, dequeued, last_send, send_failed, diagnostics::clock::now(), pacing);
       }
     }
 

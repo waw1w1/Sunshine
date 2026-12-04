@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -14,6 +15,8 @@
 #include <nlohmann/json.hpp>
 
 // local includes
+#include "live_modules.h"
+#include "logging.h"
 #include "stream_diagnostics.h"
 
 namespace stream::diagnostics {
@@ -92,6 +95,11 @@ namespace stream::diagnostics {
      * @brief Measurements and counters for one session time window.
      */
     struct window_t {
+      bool mixed = false;  ///< Exclude transition windows from algorithm comparisons.
+      std::array<std::uint32_t, 4> levels {};  ///< Frame counts by selected pacing strength.
+      std::uint32_t paced_frames = 0;  ///< Frames with at least one optional wait.
+      pacing_sample_t totals {};  ///< Per-window sum of budgets, waits and batch counters.
+      latency_t waits;  ///< Per-frame optional wait distribution, including zero waits.
       std::int64_t index = -1;  ///< Monotonic window number since session start, or -1 for an unused slot.
       latency_t capture_to_encode;  ///< Fresh capture to encoder output.
       latency_t encode_to_dequeue;  ///< Encoder output to sender dequeue.
@@ -132,6 +140,7 @@ namespace stream::diagnostics {
     std::mutex mutex;  ///< Protects the rolling windows and end time.
     std::optional<clock::time_point> ended;  ///< End time for the live stream.
     std::int64_t newest = -1;  ///< Highest window index recorded, for rejecting outdated events.
+    std::int64_t last_sender_window = -1;  ///< Most recent window with a pacing sample.
     std::array<window_t, window_count> windows {};  ///< Ring of the most recent fixed-duration observations.
 
     /**
@@ -208,7 +217,31 @@ namespace stream::diagnostics {
      */
     nlohmann::json window_json(const window_t &window) const {
       const auto start = started + window.index * window_duration;
+      const auto &modules = window.totals.modules;
+      auto metrics = nlohmann::json::object();
+      if (modules && !window.mixed) {
+        const auto unknown = std::numeric_limits<double>::quiet_NaN();
+        const std::array<double, 9> inputs {
+          double(window.send_completed_frames),
+          double(window.send_failed_frames),
+          double(window.queue_dropped_frames),
+          double(window.client_fec_reported_blocks),
+          window.client_fec_reported_blocks ? double(window.client_fec_missing_data_packets) : unknown,
+          window.client_fec_reported_blocks ? double(window.client_fec_insufficient_shard_blocks) : unknown,
+          std::chrono::duration<double, std::milli>(window.totals.waited).count(),
+          double(window.paced_frames),
+          double(window.totals.skipped)
+        };
+        for (const auto &[name, formula] : modules->metrics) {
+          const auto value = formula.run(inputs);
+          metrics[name] = value ? nlohmann::json(*value) : nlohmann::json(nullptr);
+        }
+      }
       return {
+        {"module_version", modules ? nlohmann::json(modules->version) : nlohmann::json(nullptr)},
+        {"mixed_versions", window.mixed},
+        {"pacing_enabled", modules && modules->budget.has_value()},
+        {"metrics", std::move(metrics)},
         {"start_unix_ms", to_unix_ms(start)},
         {"end_unix_ms", to_unix_ms(start + window_duration)},
         {"encoded_frames", window.encoded_frames},
@@ -217,6 +250,16 @@ namespace stream::diagnostics {
         {"queue_dropped_frames", window.queue_dropped_frames},
         {"send_completed_frames", window.send_completed_frames},
         {"send_failed_frames", window.send_failed_frames},
+        {"pacing", {
+                     {"level_frames", window.levels},
+                     {"waited_frames", window.paced_frames},
+                     {"batches", window.totals.batches},
+                     {"sleeps", window.totals.sleeps},
+                     {"queue_skips", window.totals.skipped},
+                     {"avg_budget_ms", window.waits.samples ? nlohmann::json(window.totals.budget.count() / (1000.0 * window.waits.samples)) : nlohmann::json(nullptr)},
+                     {"avg_wait_ms", window.waits.samples ? nlohmann::json(std::chrono::duration<double, std::milli>(window.totals.waited).count() / window.waits.samples) : nlohmann::json(nullptr)},
+                     {"wait", latency_json(window.waits)},
+                   }},
         {"keyframes", window.keyframes},
         {"idr_requests", window.idr_requests},
         {"ref_invalidations", window.ref_invalidations},
@@ -271,13 +314,39 @@ namespace stream::diagnostics {
     }
   }
 
-  void session_t::record_send(std::uint32_t frame_index, clock::time_point dequeued, std::optional<clock::time_point> last_send, bool failed, clock::time_point when) {
-    std::lock_guard lock {state->mutex};
+  void session_t::record_send(std::uint32_t frame_index, clock::time_point dequeued, std::optional<clock::time_point> last_send, bool failed, clock::time_point when, std::optional<pacing_sample_t> pacing) {
+    std::unique_lock lock {state->mutex};
     if (auto *window = state->window_at(last_send.value_or(when))) {
       window->send_failed_frames += failed;
       if (last_send) {
         ++window->send_completed_frames;
         window->dequeue_to_send.record(frame_index, dequeued, *last_send);
+      }
+      if (pacing && pacing->level < window->levels.size()) {
+        if (window->waits.samples && window->totals.modules != pacing->modules) {
+          window->mixed = true;
+        }
+        window->totals.modules = pacing->modules;
+        ++window->levels[pacing->level];
+        window->paced_frames += pacing->sleeps != 0;
+        window->totals.budget += pacing->budget;
+        window->totals.waited += pacing->waited;
+        window->totals.batches += pacing->batches;
+        window->totals.sleeps += pacing->sleeps;
+        window->totals.skipped += pacing->skipped;
+        const auto end = last_send.value_or(when);
+        window->waits.record(frame_index, end - pacing->waited, end);
+        if (window->index > state->last_sender_window) {
+          const auto previous = state->last_sender_window;
+          state->last_sender_window = window->index;
+          if (previous >= 0 && state->windows[previous % window_count].index == previous) {
+            const auto completed = state->windows[previous % window_count];
+            lock.unlock();
+            if (!completed.totals.modules || completed.totals.modules->log) {
+              BOOST_LOG(info) << "Video pacing session=" << state->id << " " << state->window_json(completed).dump();
+            }
+          }
+        }
       }
     }
   }

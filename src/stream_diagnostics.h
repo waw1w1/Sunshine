@@ -14,8 +14,23 @@
 // lib includes
 #include <nlohmann/json_fwd.hpp>
 
+namespace stream::live {
+  struct modules_t;
+}
+
 namespace stream::diagnostics {
   using clock = std::chrono::steady_clock;  ///< Monotonic clock used to measure pipeline timings.
+
+  /** @brief Measurements of optional pacing only, excluding the original rate guard. */
+  struct pacing_sample_t {
+    unsigned level = 0;  ///< Smoothing strength selected for this frame.
+    std::chrono::microseconds budget {};  ///< Target spread of this frame.
+    clock::duration waited {};  ///< Measured time inside optional sleeps, including scheduler overshoot.
+    std::uint32_t batches = 0;  ///< Batch attempts.
+    std::uint32_t sleeps = 0;  ///< Optional timer waits.
+    std::uint32_t skipped = 0;  ///< Future deadlines skipped because another frame was pending.
+    std::shared_ptr<const live::modules_t> modules {};  ///< Module generation pinned at frame start.
+  };
 
   /**
    * @brief Store rolling diagnostic windows for one stream.
@@ -74,8 +89,9 @@ namespace stream::diagnostics {
      * @param last_send Timestamp immediately after the last packet send was attempted, if reached.
      * @param failed Whether any send attempts failed after fallback, or sending was aborted.
      * @param when Timestamp of the outcome if no final send was reached.
+     * @param pacing Optional sender measurements for this frame.
      */
-    void record_send(std::uint32_t frame_index, clock::time_point dequeued, std::optional<clock::time_point> last_send, bool failed, clock::time_point when = clock::now());
+    void record_send(std::uint32_t frame_index, clock::time_point dequeued, std::optional<clock::time_point> last_send, bool failed, clock::time_point when = clock::now(), std::optional<pacing_sample_t> pacing = std::nullopt);
 
     /**
      * @brief Record one distinct client-reported FEC block.

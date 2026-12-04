@@ -37,6 +37,7 @@
 #include "entry_handler.h"
 #include "globals.h"
 #include "httpcommon.h"
+#include "live_modules.h"
 #include "logging.h"
 #include "main.h"
 #include "nvhttp.h"
@@ -499,6 +500,20 @@ int main(int argc, char *argv[]) {
     return lifetime::desired_exit_code;
   }
 
+  std::jthread module_loader {[](std::stop_token stop) {
+    const auto path = platf::appdata() / "stream.live";
+    while (!stop.stop_requested()) {
+      try {
+        if (stream::live::registry.refresh(path)) {
+          const auto active = stream::live::registry.current();
+          BOOST_LOG(info) << "Live modules active: " << active->version << " pacing=" << bool(active->budget) << " metrics=" << active->metrics.size();
+        }
+      } catch (const std::exception &e) {
+        BOOST_LOG(warning) << "Live modules rejected: " << e.what() << "; retained " << stream::live::registry.current()->version;
+      }
+      std::this_thread::sleep_for(250ms);
+    }
+  }};
   std::jthread httpThread {nvhttp::start};
   std::jthread configThread {confighttp::start};
   std::jthread rtspThread {rtsp_stream::start};

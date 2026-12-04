@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 
 // local includes
+#include "src/live_modules.h"
 #include "src/stream_diagnostics.h"
 #include "src/video.h"
 
@@ -28,6 +29,26 @@ namespace {
   constexpr diagnostics::clock::time_point started {25s};  ///< Fixed monotonic start for deterministic timing tests.
   constexpr std::chrono::system_clock::time_point started_utc {1'750'000'000'000ms};  ///< Corresponding wall-clock start time.
   constexpr auto start_unix_ms = 1'750'000'000'000;  ///< Unix timestamp of the test session start, in milliseconds.
+
+  TEST(StreamDiagnostics, MeasuresOptionalWaitAndQueueBypassAcrossWindows) {
+    diagnostics::session_t session {17, 1920, 1080, 60, started, started_utc};
+    session.record_send(1, started, started + 3ms, false, started + 3ms, diagnostics::pacing_sample_t {3, 4ms, 1500us, 6, 3, 1});
+    session.record_send(2, started, started + 4ms, false, started + 4ms, diagnostics::pacing_sample_t {0, 1ms, 0us, 2, 0, 1});
+    session.record_send(3, started + 5s, std::nullopt, true, started + 5s, diagnostics::pacing_sample_t {});
+    session.record_send(4, started + 10s, std::nullopt, true, started + 10s);
+    const auto windows = session.snapshot(0, started + 11s).at("windows");
+    const auto &stats = windows.at(0).at("pacing");
+    EXPECT_EQ(stats.at("level_frames"), nlohmann::json::array({1, 0, 0, 1}));
+    EXPECT_EQ(stats.at("waited_frames"), 1);
+    EXPECT_EQ(stats.at("batches"), 8);
+    EXPECT_EQ(stats.at("sleeps"), 3);
+    EXPECT_EQ(stats.at("queue_skips"), 2);
+    EXPECT_EQ(stats.at("avg_budget_ms"), 2.5);
+    EXPECT_EQ(stats.at("avg_wait_ms"), 0.75);
+    EXPECT_EQ(stats.at("wait").at("max_ms"), 1.5);
+    EXPECT_EQ(windows.at(1).at("pacing").at("avg_wait_ms"), 0);
+    EXPECT_TRUE(windows.at(2).at("pacing").at("avg_wait_ms").is_null());
+  }
 
   TEST(StreamDiagnostics, SeparatesPipelineStagesAndSkipsMissingCapture) {
     auto session = diagnostics::session_t {17, 2560, 1440, 59.94, started, started_utc};
@@ -235,5 +256,86 @@ namespace {
     EXPECT_EQ(ids.back(), sessions.at(sessions.size() - 4).at("session_id"));
     EXPECT_EQ(false, sessions.at(sessions.size() - 4).at("active"));
     EXPECT_EQ(ids.at(1), sessions.back().at("session_id"));
+  }
+}  // namespace
+
+namespace {
+  using namespace std::chrono_literals;
+  using stream::live::modules_t;
+
+  TEST(LiveModules, OriginalAdaptiveAndCustomSchedules) {
+    const auto original = modules_t::compile("v1 base\noriginal\nlog off");
+    EXPECT_FALSE(original->log);
+    const auto adaptive = modules_t::compile("v1 adaptive\nbudget_us auto_us");
+    const auto custom = modules_t::compile("# test\nv1 experiment\nbudget_us level 1 > auto_us 2 * 200 if\nbatch packets 2 / 8 min 2 max");
+    auto plan = [](const auto &module, unsigned level) {
+      return module->plan(120, 48000, 50000, 40, level, 4000us, 46);
+    };
+    EXPECT_EQ(plan(original, 3), std::make_pair(0us, size_t(46)));
+    EXPECT_EQ(plan(adaptive, 3), std::make_pair(4000us, size_t(4)));
+    EXPECT_EQ(plan(custom, 0), std::make_pair(200us, size_t(8)));
+    EXPECT_EQ(plan(custom, 2), std::make_pair(6000us, size_t(8)));
+    EXPECT_EQ(plan(modules_t::compile("v1 bad\nbudget_us 1 0 /"), 2), plan(original, 2));
+    EXPECT_EQ(plan(modules_t::compile("v1 bad\nbudget_us 10\nbatch 0"), 2), plan(original, 2));
+  }
+
+  TEST(LiveModules, RejectsInvalidBundles) {
+    for (const auto *source : {"", "v2 name\noriginal", "v1 a\noriginal\nbatch 1", "v1 a\nbudget_us 1 +", "v1 a\nbudget_us 1 2", "v1 a\nbudget_us bad", "v1 a\nbudget_us nan", "v1 a\noriginal extra", "v1 a\noriginal\nmetric a 1\nmetric a 2", "v1 a\noriginal\noriginal"}) {
+      EXPECT_THROW(modules_t::compile(source), std::invalid_argument);
+    }
+    std::string large = "v1 a\nbudget_us 1";
+    for (int i = 0; i < 32; ++i) {
+      large += " 1 +";
+    }
+    EXPECT_THROW(modules_t::compile(large), std::invalid_argument);
+  }
+
+  TEST(LiveModules, PinsActiveVersionAndRejectsBrokenUpdates) {
+    stream::live::registry_t registry;
+    const auto file = std::filesystem::current_path() / ("live-test-" + std::to_string(diagnostics::clock::now().time_since_epoch().count()));
+    EXPECT_FALSE(registry.refresh(file));
+    std::ofstream(file) << "v1 first\noriginal";
+    ASSERT_TRUE(registry.refresh(file));
+    auto pinned = registry.current();
+    EXPECT_FALSE(registry.refresh(file));
+    std::ofstream(file) << "invalid";
+    EXPECT_THROW(registry.refresh(file), std::invalid_argument);
+    EXPECT_FALSE(registry.refresh(file));
+    std::ofstream(file) << std::string(17000, 'x');
+    EXPECT_THROW(registry.refresh(file), std::invalid_argument);
+    EXPECT_EQ(registry.current(), pinned);
+    std::ofstream(file) << "v1 next\nbudget_us auto_us";
+    EXPECT_TRUE(registry.refresh(file));
+    EXPECT_EQ(registry.current()->version, "next");
+    EXPECT_EQ(pinned->version, "first");
+    std::ofstream(file) << "v1 first\noriginal";
+    EXPECT_TRUE(registry.refresh(file));
+    EXPECT_FALSE(registry.current()->budget);
+    std::filesystem::remove(file);
+  }
+
+  TEST(LiveModules, LabelsMixedWindowsAndPreservesUnknownFeedback) {
+    diagnostics::session_t session {7, 1920, 1080, 60, started, started_utc};
+    diagnostics::pacing_sample_t sample;
+    sample.modules = modules_t::compile("v1 A\noriginal\nmetric loss insufficient reports /\nmetric delta sent failed - 2 +\nmetric absent missing");
+    auto send = [&](auto t) {
+      session.record_send(1, t, t, false, t, sample);
+    };
+    send(started);
+    send(started + 5s);
+    sample.modules = modules_t::compile("v1 B\nbudget_us auto_us\nmetric loss insufficient reports /\nlog off");
+    send(started + 6s);
+    session.record_client_fec_block(2, true, started + 10s);
+    send(started + 10s);
+    send(started + 15s);
+    const auto windows = session.snapshot(0, started + 16s).at("windows");
+    EXPECT_TRUE(windows[0]["metrics"]["loss"].is_null());
+    EXPECT_TRUE(windows[0]["metrics"]["absent"].is_null());
+    EXPECT_EQ(windows[0]["metrics"]["delta"], 3);
+    EXPECT_TRUE(windows[1]["mixed_versions"]);
+    EXPECT_TRUE(windows[1]["metrics"].empty());
+    EXPECT_EQ(windows[2]["module_version"], "B");
+    EXPECT_EQ(windows[2]["metrics"]["loss"], 1);
+    EXPECT_TRUE(windows[2]["pacing_enabled"]);
   }
 }  // namespace
