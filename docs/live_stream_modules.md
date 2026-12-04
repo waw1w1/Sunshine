@@ -160,3 +160,11 @@ example, `fec_pct base` plus `fec_extra 20` raises a 20% base to 40% (before
 rounding). Do not change the negotiated FEC config to run this experiment.
 Examine received frame counts, report sequence gaps, render gaps, RTT and
 the parity packet total before keeping higher redundancy.
+
+Use `./tools/stream-live.ps1 -Mode Quality` for the high-redundancy profile
+in `tools/quality.live`. With a 20% configured base it requests 60% parity.
+It distributes even small frames over a target of 48% of a frame interval
+or the larger automatic estimate, capped at 6 ms. This can increase traffic
+by roughly a third compared with 20% parity at the same video bitrate, before
+rounding, retransmissions and headers. It cannot guarantee delivery during
+an outage. Roll back if queueing, stalls or phone loss increase.

@@ -1,0 +1,12 @@
+v1 quality
+# Keep the stream bitrate unchanged. At a 20% base this requests 60% parity.
+congestion delay 15 / backlog 3 * + 1 min
+smooth deficit 6 * repair 0.35 * + busy 0.25 * + 0.60 max 1 min
+# Spread small frames too. Four milliseconds at 120 Hz, never more than six.
+budget_us 480000 fps / auto_us max 6000 min
+batch packets 12 / 1 max
+fec_pct base
+fec_extra 40
+log on
+metric insufficient_per_1000_sent insufficient 1000 * sent /
+metric missing_per_1000_sent missing 1000 * sent /
