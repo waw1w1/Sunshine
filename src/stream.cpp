@@ -40,6 +40,7 @@
 #include "thread_safe.h"
 #include "utility.h"
 #include "video_pacing.h"
+#include "video_repair.h"
 
 constexpr int IDX_START_A = 0;  ///< Control-stream message index for the first stream-start packet.
 constexpr int IDX_START_B = 1;  ///< Control-stream message index for the second stream-start packet.
@@ -505,6 +506,7 @@ namespace stream {
    */
   struct session_t {
     video_pacing_t pacing;  ///< Independent video pacing for this client.
+    video_repair_t repair;  ///< Short-lived packet cache scoped to this connection.
     adaptation_t adaptation;  ///< Per-client link observations and parity budget.
     config_t config;  ///< Stream or encoder configuration captured for the worker.
     std::shared_ptr<diagnostics::session_t> diagnostics;  ///< Rolling host and client feedback measurements for this stream.
@@ -1256,10 +1258,21 @@ namespace stream {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
     });
 
+    // Protocol 13 is dispatched only after control channel authentication.
+    server->map(video_repair_t::type, [](session_t *session, const std::string_view &payload) {
+      if (session->config.controlProtocolType == 13) {
+        const bool started = session->repair.enabled();
+        if (session->repair.request(payload, video_repair_t::clock::now()) && !started) {
+          BOOST_LOG(info) << "Moonlight video repair enabled";
+        }
+      }
+    });
+
     // Moonlight sends v1 measurements only after discovering the serverinfo capability.
     server->map(diagnostics::telemetry_type, [](session_t *session, const std::string_view &payload) {
-      if (session->diagnostics) {
-        session->diagnostics->record_telemetry(payload);
+      if (session->diagnostics && session->diagnostics->record_telemetry(payload) && session->repair.enabled()) {
+        const auto stats = session->repair.stats();
+        BOOST_LOG(info) << "Video repair totals requested=" << stats.requested << " queued=" << stats.queued << " sent=" << stats.sent << " failed=" << stats.failed << " expired=" << stats.expired;
       }
     });
 
@@ -2016,6 +2029,14 @@ namespace stream {
               batch_info.block_offset = next_shard_to_send;
               batch_info.block_count = current_batch_size;
 
+              if (session->repair.enabled()) {
+                const auto sent_at = video_repair_t::clock::now();
+                for (auto index = next_shard_to_send; index <= static_cast<size_t>(x); ++index) {
+                  const auto prefix = shards.prefixsize ? std::string_view {shards.prefix(index), shards.prefixsize} : std::string_view {};
+                  session->repair.remember(static_cast<std::uint16_t>(lowseq + index), prefix, {shards.data(index), shards.blocksize}, sent_at);
+                }
+              }
+
               frame_send_batch_latency_logger.first_point_now();
               // Use a batched send if it's supported on this platform
               if (!platf::send_batch(batch_info)) {
@@ -2385,6 +2406,14 @@ namespace stream {
     auto address = session->video.peer.address();
     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, config::stream.dscp_tagging && session->config.videoQosType != 0);
 
+    // Join before releasing the broadcast socket or the session's video endpoint.
+    std::jthread repair_worker {[&, socket = static_cast<std::uintptr_t>(ref->video_sock.native_handle())](std::stop_token stop) {
+      platf::set_thread_name("session::repair");
+      session->repair.run(stop, [&](const std::string &packet) {
+        platf::send_info_t info {nullptr, 0, packet.data(), packet.size(), socket, address, session->video.peer.port(), session->localAddress};
+        return platf::send(info);
+      });
+    }};
     BOOST_LOG(debug) << "Start capturing Video"sv;
     video::capture(session->mail, session->config.monitor, session);
   }

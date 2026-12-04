@@ -132,3 +132,31 @@ separate: a live report can describe several seconds without a video frame.
 Use the sum of lost frames divided by the sum of total frames over reported,
 non-overlapping Android intervals. No frames means unknown loss. Compare
 render gaps separately. These observations do not change the live policy.
+
+## Selective video repair and extra FEC
+
+Sunshine advertises `SunshineVideoRepairVersion=1` in serverinfo. A compatible
+client sends control type `0x5511` on the authenticated encrypted connection.
+The 12-byte request consists of version 1, a zero byte, a big-endian 16-bit RTP
+base and a big-endian 64-bit bitmap. Bit i requests (base + i) modulo 65536.
+A zero base and zero mask opt in without requesting packets. For example,
+`0100fffe0000000000000005` requests 65534 and 0. Old clients need no cache.
+
+The host retains up to 4096 original datagrams per opted-in connection (2048
+bytes per datagram, valid for 100 ms). Repairs are sent unchanged to the same
+video endpoint by a separate worker. At most two retries are admitted per
+packet, at least 4 ms apart. The queue holds 128 requests. A burst allowance
+starts at 64 packets and earns one retry per three original packets up to 128.
+The local log's Video repair totals are cumulative per client. Only client
+telemetry can establish actual delivered frames. A group that never arrives
+cannot be identified by a per-group bitmap alone.
+
+The optional live formula `fec_extra` is evaluated after ordinary and priority
+allocation. Its result adds 0–40 percentage points above the selected parity
+rate, capped at 100% and at four valid blocks. It is disabled for a zero FEC
+configuration. This deliberately exceeds the static parity budget without
+changing the negotiated encoder bitrate. It costs additional traffic. For
+example, `fec_pct base` plus `fec_extra 20` raises a 20% base to 40% (before
+rounding). Do not change the negotiated FEC config to run this experiment.
+Examine received frame counts, report sequence gaps, render gaps, RTT and
+the parity packet total before keeping higher redundancy.

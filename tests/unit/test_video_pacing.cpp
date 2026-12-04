@@ -117,6 +117,21 @@ TEST(VideoPacing, ParityCreditSurvivesRoundingAndFourBlockLimit) {
   EXPECT_EQ(choose(true, 848).percentage, 20);
 }
 
+TEST(VideoPacing, ExtraParityDoesNotRenegotiateBitrateOrDisableLargeFrameProtection) {
+  stream::adaptation_t controller;
+  const auto experiment = stream::live::modules_t::compile("v1 extra\noriginal\nfec_extra 20");
+  const auto ordinary = controller.decide(*experiment, 20, false, 100 * 1200, 1200, 2);
+  EXPECT_EQ(ordinary.percentage, 40);
+  EXPECT_EQ(ordinary.baseline, 20);
+  EXPECT_EQ(ordinary.parity, 40);
+  EXPECT_EQ(controller.decide(*experiment, 20, true, 848 * 1200, 1200, 2).percentage, 20);
+  EXPECT_EQ(controller.decide(*experiment, 0, true, 1200, 1200, 2).percentage, 0);
+  const auto capped = stream::live::modules_t::compile("v1 capped\noriginal\nfec_extra 1000");
+  EXPECT_EQ(controller.decide(*capped, 20, true, 120000, 1200, 2).percentage, 60);
+  EXPECT_EQ(controller.decide(*capped, 90, true, 120000, 1200, 2).percentage, 100);
+  EXPECT_THROW(stream::live::modules_t::compile("v1 bad\noriginal\nfec_extra 1\nfec_extra 2"), std::invalid_argument);
+}
+
 TEST(VideoPacing, IndependentPoliciesAndInvalidFeedbackExpressions) {
   stream::adaptation_t controller;
   using stream::live::modules_t;

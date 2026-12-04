@@ -132,6 +132,7 @@ namespace stream::live {
     std::optional<expression_t> congestion;  ///< Congestion estimate in [0,1].
     std::optional<expression_t> smooth;  ///< Continuous fraction of the maximum frame spread.
     std::optional<expression_t> fec_pct;  ///< Target parity percentage for ordinary frames.
+    std::optional<expression_t> fec_extra;  ///< Opt-in extra parity points without lowering the encoder bitrate.
     std::optional<expression_t> key_bonus;  ///< Extra percentage points for protected frames.
     static constexpr std::array<std::string_view, 7> network {"fps", "kbps", "bytes", "packets", "level", "auto_us", "max_batch"};  ///< Frame inputs.
     static constexpr std::array<std::string_view, 9> diagnostics {"sent", "failed", "dropped", "reports", "missing", "insufficient", "wait_ms", "waited", "skips"};  ///< Window inputs.
@@ -175,6 +176,8 @@ namespace stream::live {
           out->smooth.emplace(line, controls);
         } else if (key == "fec_pct" && !out->fec_pct) {
           out->fec_pct.emplace(line, controls);
+        } else if (key == "fec_extra" && !out->fec_extra) {
+          out->fec_extra.emplace(line, controls);
         } else if (key == "key_bonus" && !out->key_bonus) {
           out->key_bonus.emplace(line, controls);
         } else if (key == "log" && !logging && line >> name && (name == "on" || name == "off")) {

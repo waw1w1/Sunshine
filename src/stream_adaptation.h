@@ -110,7 +110,7 @@ namespace stream {
       return total;
     }
 
-    /** @brief Evaluate live policies and spend only previously saved parity packets. */
+    /** @brief Evaluate live policies, charging priority boosts against savings and extra FEC separately. */
     protection_t decide(const live::modules_t &policy, int base, bool priority, size_t bytes, size_t blocksize, int minimum) {
       protection_t result;
       result.priority = priority;
@@ -124,13 +124,14 @@ namespace stream {
         result.strength = std::clamp(policy.smooth->run(inputs).value_or(0), 0.0, 1.0);
       }
       const auto normal = cost(bytes, blocksize, minimum, base);
-      if (!normal || !base || (!policy.fec_pct && !policy.key_bonus)) {
+      if (!normal || !base || (!policy.fec_pct && !policy.key_bonus && !policy.fec_extra)) {
         credit = 0;
         result.baseline = result.parity = normal.value_or(0);
         return result;
       }
       result.baseline = result.parity = *normal;
-      const auto target = policy.fec_pct ? policy.fec_pct->run(inputs).value_or(base) : base * 0.85;
+      const auto target = policy.fec_pct ? policy.fec_pct->run(inputs).value_or(base) : policy.key_bonus ? base * 0.85 :
+                                                                                                           double(base);
       const int ordinary = int(std::round(std::clamp(target, std::max(1.0, base * 0.5), double(base))));
       const double extra = priority && policy.key_bonus ? policy.key_bonus->run(inputs).value_or(0) : 0;
       // Priority frames keep at least the configured protection. Large frames must
@@ -145,6 +146,18 @@ namespace stream {
           result.boosted = priority && policy.key_bonus && *required > ordinary_cost.value_or(*normal);
           credit = std::min(128, credit + *normal - *required);
           break;
+        }
+      }
+      if (policy.fec_extra) {
+        const auto points = int(std::round(std::clamp(policy.fec_extra->run(inputs).value_or(0), 0.0, 40.0)));
+        // Never reduce an existing rate or trigger the packetizer's oversized-frame fallback.
+        for (int pct = std::min(100, result.percentage + points); pct > result.percentage; --pct) {
+          const auto count = cost(bytes, blocksize, minimum, pct);
+          if (count && *count >= result.parity) {
+            result.percentage = pct;
+            result.parity = *count;
+            break;
+          }
         }
       }
       return result;
