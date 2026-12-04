@@ -96,6 +96,9 @@ namespace stream::diagnostics {
      */
     struct window_t {
       bool mixed = false;  ///< Exclude transition windows from algorithm comparisons.
+      std::uint32_t priority_frames = 0;  ///< IDR and recovery frames.
+      std::uint32_t boosted_frames = 0;  ///< Priority frames with more parity than ordinary frames.
+      std::uint32_t priority_pct = 0;  ///< Sum of requested priority FEC percentages.
       std::array<std::uint32_t, 4> levels {};  ///< Frame counts by selected pacing strength.
       std::uint32_t paced_frames = 0;  ///< Frames with at least one optional wait.
       pacing_sample_t totals {};  ///< Per-window sum of budgets, waits and batch counters.
@@ -218,6 +221,10 @@ namespace stream::diagnostics {
     nlohmann::json window_json(const window_t &window) const {
       const auto start = started + window.index * window_duration;
       const auto &modules = window.totals.modules;
+      const auto &protection = window.totals.protection;
+      const auto average = [](double sum, unsigned count) {
+        return count ? nlohmann::json(sum / count) : nlohmann::json(nullptr);
+      };
       auto metrics = nlohmann::json::object();
       if (modules && !window.mixed) {
         const auto unknown = std::numeric_limits<double>::quiet_NaN();
@@ -241,6 +248,16 @@ namespace stream::diagnostics {
         {"module_version", modules ? nlohmann::json(modules->version) : nlohmann::json(nullptr)},
         {"mixed_versions", window.mixed},
         {"pacing_enabled", modules && modules->budget.has_value()},
+        {"network", {
+                      {"busy", average(protection.busy, window.waits.samples)},
+                      {"strength", average(protection.strength, window.waits.samples)},
+                      {"ordinary_pct", average(protection.percentage - window.priority_pct, window.waits.samples - window.priority_frames)},
+                      {"priority_pct", average(window.priority_pct, window.priority_frames)},
+                      {"priority_frames", window.priority_frames},
+                      {"boosted_frames", window.boosted_frames},
+                      {"parity_packets", protection.parity},
+                      {"static_parity_packets", protection.baseline},
+                    }},
         {"metrics", std::move(metrics)},
         {"start_unix_ms", to_unix_ms(start)},
         {"end_unix_ms", to_unix_ms(start + window_duration)},
@@ -327,6 +344,16 @@ namespace stream::diagnostics {
           window->mixed = true;
         }
         window->totals.modules = pacing->modules;
+        const auto &applied = pacing->protection;
+        auto &sum = window->totals.protection;
+        sum.busy += applied.busy;
+        sum.strength += applied.strength;
+        sum.percentage += applied.percentage;
+        sum.baseline += applied.baseline;
+        sum.parity += applied.parity;
+        window->priority_frames += applied.priority;
+        window->boosted_frames += applied.boosted;
+        window->priority_pct += applied.priority ? applied.percentage : 0;
         ++window->levels[pacing->level];
         window->paced_frames += pacing->sleeps != 0;
         window->totals.budget += pacing->budget;

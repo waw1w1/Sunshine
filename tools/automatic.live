@@ -1,0 +1,12 @@
+v1 automatic
+# RTT growth (milliseconds) and fraction of frames dequeued with a backlog.
+congestion delay 15 / backlog 3 * + 1 min
+# Scale the maximum spread continuously. Unrecovered blocks carry more weight.
+smooth deficit 6 * repair 0.35 * + busy 0.25 * + 1 min
+budget_us auto_us
+# Reserve part of the parity allowance for recovery, avoiding bursts on busy paths.
+fec_pct base 0.62 deficit 3 * repair 0.25 * + 0.33 min + busy 0.20 * - *
+key_bonus 8 deficit 80 * + repair 8 * + 1 busy - *
+log on
+metric insufficient_per_1000_sent insufficient 1000 * sent /
+metric missing_per_1000_sent missing 1000 * sent /

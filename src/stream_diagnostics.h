@@ -14,9 +14,8 @@
 // lib includes
 #include <nlohmann/json_fwd.hpp>
 
-namespace stream::live {
-  struct modules_t;
-}
+// local includes
+#include "stream_adaptation.h"
 
 namespace stream::diagnostics {
   using clock = std::chrono::steady_clock;  ///< Monotonic clock used to measure pipeline timings.
@@ -30,6 +29,7 @@ namespace stream::diagnostics {
     std::uint32_t sleeps = 0;  ///< Optional timer waits.
     std::uint32_t skipped = 0;  ///< Future deadlines skipped because another frame was pending.
     std::shared_ptr<const live::modules_t> modules {};  ///< Module generation pinned at frame start.
+    protection_t protection {};  ///< Applied network controls for this frame.
   };
 
   /**

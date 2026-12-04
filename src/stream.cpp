@@ -31,6 +31,7 @@
 #include "platform/common.h"
 #include "process.h"
 #include "stream.h"
+#include "stream_adaptation.h"
 #include "stream_client_feedback.h"
 #include "stream_diagnostics.h"
 #include "super_screen_session.h"
@@ -504,6 +505,7 @@ namespace stream {
    */
   struct session_t {
     video_pacing_t pacing;  ///< Independent video pacing for this client.
+    adaptation_t adaptation;  ///< Per-client link observations and parity budget.
     config_t config;  ///< Stream or encoder configuration captured for the worker.
     std::shared_ptr<diagnostics::session_t> diagnostics;  ///< Rolling host and client feedback measurements for this stream.
 
@@ -1259,6 +1261,7 @@ namespace stream {
       if (const auto evidence = session->control.client_fec_feedback.accept(payload)) {
         if (evidence->missing_data_packets) {
           session->pacing.report(evidence->insufficient_shards);
+          session->adaptation.report(evidence->insufficient_shards);
         }
         if (session->diagnostics) {
           session->diagnostics->record_client_fec_block(evidence->missing_data_packets, evidence->insufficient_shards);
@@ -1463,9 +1466,12 @@ namespace stream {
             // ENet updates lastReceiveTime when it measures a reliable control packet's ACK.
             // Sample on a new ACK so idle windows do not inherit the last observation.
             const auto ack_time = session->control.peer->lastReceiveTime;
-            if (session->diagnostics && ack_time != 0 && ack_time != session->control.last_rtt_ack) {
+            if (ack_time != 0 && ack_time != session->control.last_rtt_ack) {
               session->control.last_rtt_ack = ack_time;
-              session->diagnostics->record_control_rtt(session->control.peer->roundTripTime);
+              session->adaptation.rtt(session->control.peer->roundTripTime);
+              if (session->diagnostics) {
+                session->diagnostics->record_control_rtt(session->control.peer->roundTripTime);
+              }
             }
 
             auto &feedback_queue = session->control.feedback_queue;
@@ -1775,7 +1781,9 @@ namespace stream {
         frame_header.frame_processing_latency = 0;
       }
 
-      auto fecPercentage = config::stream.fec_percentage;
+      diagnostics::pacing_sample_t pacing;
+      pacing.modules = live::registry.current();
+      session->adaptation.observe(dequeued, packets->peek());
 
       // Insert space for packet headers
       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
@@ -1786,6 +1794,9 @@ namespace stream {
 
       // There are 2 bits for FEC block count for a maximum of 4 FEC blocks
       constexpr auto MAX_FEC_BLOCKS = 4;
+
+      pacing.protection = session->adaptation.decide(*pacing.modules, config::stream.fec_percentage, packet->is_idr() || packet->after_ref_frame_invalidation, payload.size(), blocksize, session->config.minRequiredFecPackets);
+      auto fecPercentage = pacing.protection.percentage;
 
       auto max_data_shards_per_fec_block = fec::max_data_shards(fecPercentage);
 
@@ -1798,6 +1809,7 @@ namespace stream {
       if (fec_blocks_needed > MAX_FEC_BLOCKS) {
         BOOST_LOG(warning) << "Skipping FEC for abnormally large encoded frame (needed "sv << fec_blocks_needed << " FEC blocks)"sv;
         fecPercentage = 0;
+        pacing.protection.percentage = 0;
         fec_blocks_needed = MAX_FEC_BLOCKS;
       }
 
@@ -1829,8 +1841,6 @@ namespace stream {
       }
 
       std::optional<diagnostics::clock::time_point> last_send;
-      diagnostics::pacing_sample_t pacing;
-      pacing.modules = live::registry.current();
       bool send_failed = false;
       try {
         // Use around 80% of 1Gbps          1Gbps            percent    ms     packet      byte
@@ -1848,8 +1858,12 @@ namespace stream {
 
         const auto &monitor = session->config.monitor;
         const auto fps = monitor.framerateX100 > 0 ? monitor.framerateX100 / 100.0 : monitor.framerate;
-        const auto automatic = session->pacing.window(dequeued, fps, packet->data_size(), monitor.bitrate);
+        auto automatic = session->pacing.window(dequeued, fps, packet->data_size(), monitor.bitrate);
         pacing.level = pacing.modules->budget ? session->pacing.strength() : 0;
+        if (pacing.modules->smooth) {
+          automatic = video_pacing_t::spread(fps, packet->data_size(), monitor.bitrate, 0.72 * pacing.protection.strength);
+          pacing.level = static_cast<unsigned>(std::round(3 * pacing.protection.strength));
+        }
         const auto origin = packet->encoded_at.value_or(dequeued);
         size_t total_packets = 0;
         for (auto it = fec_blocks_begin; it != fec_blocks_end; ++it) {

@@ -2,13 +2,13 @@
 .SYNOPSIS
 Publishes a stream policy bundle atomically and verifies the running host acknowledged it.
 .DESCRIPTION
-Use -Mode Original or Adaptive, -Bundle for custom programs, or -Mode Rollback.
+Use -Mode Original, Adaptive or Automatic, -Bundle for custom programs, or -Mode Rollback.
 The default config directory is the local Windows deployment under the checkout.
 #>
 [CmdletBinding(DefaultParameterSetName='Preset')]
 param(
     [Parameter(ParameterSetName='Preset',Mandatory)]
-    [ValidateSet('Original','Adaptive','Rollback')][string]$Mode,
+    [ValidateSet('Original','Adaptive','Automatic','Rollback')][string]$Mode,
     [Parameter(ParameterSetName='File',Mandatory)][string]$Bundle,
     [string]$ConfigDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'sunshine部署/config')
 )
@@ -40,6 +40,8 @@ try {
         [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Bundle).Path)
     } elseif ($Mode -eq 'Rollback') {
         [IO.File]::ReadAllText($previous)
+    } elseif ($Mode -eq 'Automatic') {
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'automatic.live'))
     } elseif ($Mode -eq 'Adaptive') {
         $base.Replace("v1 original`noriginal","v1 adaptive`nbudget_us auto_us")
     } else { $base }

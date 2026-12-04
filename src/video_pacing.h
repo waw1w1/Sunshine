@@ -31,12 +31,17 @@ namespace stream {
         --level;
         decay = now + std::chrono::seconds(1);
       }
+      constexpr double fractions[] = {0.096, 0.24, 0.48, 0.72};
+      return spread(fps, encoded_bytes, kbps, fractions[level]);
+    }
+
+    /** @brief Scale a selected fraction by frame duration and compressed size. */
+    static std::chrono::microseconds spread(double fps, std::size_t encoded_bytes, int kbps, double fraction) {
       // Scale by the shorter of a frame interval and the time this frame consumes
       // at the negotiated video bitrate. Tiny updates should leave promptly.
       const auto interval = 1000000.0 / std::max(1.0, fps);
       const auto duration = kbps > 0 ? std::min(interval, encoded_bytes * 8000.0 / kbps) : interval;
-      constexpr double fractions[] = {0.096, 0.24, 0.48, 0.72};
-      return std::chrono::microseconds(static_cast<int>(std::min(12000.0, duration * fractions[level]) + 0.5));
+      return std::chrono::microseconds(static_cast<int>(std::min(12000.0, duration * fraction) + 0.5));
     }
 
     /** @brief Return the absolute offset of a batch within a nonempty frame. */

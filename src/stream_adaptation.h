@@ -1,0 +1,167 @@
+/**
+ * @file src/stream_adaptation.h
+ * @brief Per-client network measurements and bounded live video protection.
+ */
+#pragma once
+
+// standard includes
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <optional>
+
+// local includes
+#include "live_modules.h"
+
+namespace stream {
+  namespace fec {
+    /** @brief Maximum data packets per Reed-Solomon block at the given percentage. */
+    int max_data_shards(int percentage);
+  }  // namespace fec
+
+  /** @brief Applied policy for a single encoded frame. */
+  struct protection_t {
+    double busy = 0;  ///< Estimated congestion, not measured link utilization.
+    double strength = 0;  ///< Continuous pacing fraction.
+    int percentage = 0;  ///< Requested FEC after the parity budget guard.
+    int baseline = 0;  ///< Parity packets with static FEC.
+    int parity = 0;  ///< Planned parity packets after rounding and the client minimum.
+    bool priority = false;  ///< IDR or recovery frame.
+    bool boosted = false;  ///< Priority actually purchased more parity than ordinary protection.
+  };
+
+  /** @brief Collect partial client feedback without treating a missing report as proof of delivery. */
+  class adaptation_t {
+  public:
+    using clock = std::chrono::steady_clock;  ///< Same time base as the video sender.
+
+    /** @brief Count one deduplicated block with missing video data on the control thread. */
+    void report(bool insufficient) {
+      (insufficient ? failures : repairs).fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /** @brief Publish a fresh control acknowledgement, ignoring uninitialized RTT. */
+    void rtt(unsigned ms) {
+      if (ms) {
+        latest.store(ms, std::memory_order_relaxed);
+      }
+    }
+
+    /** @brief Update normalized evidence twice per second on the sender thread. */
+    void observe(clock::time_point now, bool queued) {
+      using namespace std::chrono_literals;
+      if (!start) {
+        start = now;
+      }
+      if (now - *start >= 500ms) {
+        const double bad = failures.exchange(0, std::memory_order_relaxed);
+        const double fixed = repairs.exchange(0, std::memory_order_relaxed);
+        if (now - *start > 2s) {
+          deficit = repair = backlog = delay = floor_ms = 0;
+          credit = 0;
+        } else {
+          const double count = std::max(8u, frames);
+          deficit = blend(deficit, std::min(1.0, bad / count));
+          repair = blend(repair, std::min(1.0, fixed / count));
+          backlog = blend(backlog, pending / count);
+        }
+        frames = pending = 0;
+        start = now;
+      }
+      if (const auto sample = latest.exchange(0, std::memory_order_relaxed)) {
+        // Age out an obsolete route minimum slowly, but adopt a faster path immediately.
+        if (!floor_ms || now - last_ack > 3s) {
+          floor_ms = sample;
+          delay = 0;
+        }
+        floor_ms = std::min(double(sample), floor_ms + 0.25 * std::chrono::duration<double>(now - last_ack).count());
+        delay = blend(delay, sample - floor_ms);
+        last_ack = now;
+      } else if (now - last_ack > 3s) {
+        delay = 0;
+      }
+      ++frames;
+      pending += queued;
+    }
+
+    /** @brief Compute parity costs with the same aligned block split as the packetizer. */
+    static std::optional<int> cost(size_t bytes, size_t blocksize, int minimum, int pct) {
+      if (!bytes || !blocksize || !pct) {
+        return 0;
+      }
+      const auto data = (bytes + blocksize - 1) / blocksize;
+      const auto limit = std::min(fec::max_data_shards(pct), 255 - std::max(0, minimum));
+      if (limit <= 0 || data > 4 * size_t(fec::max_data_shards(pct))) {
+        return {};
+      }
+      const auto blocks = (data + fec::max_data_shards(pct) - 1) / fec::max_data_shards(pct);
+      const auto width = (bytes / blocks + blocksize - 1) / blocksize;
+      int total = 0;
+      for (size_t i = 0; i < blocks; ++i) {
+        const auto n = i + 1 == blocks ? data - i * width : width;
+        if (!n || n > size_t(limit)) {
+          return {};
+        }
+        total += std::max(minimum, int((n * pct + 99) / 100));
+      }
+      return total;
+    }
+
+    /** @brief Evaluate live policies and spend only previously saved parity packets. */
+    protection_t decide(const live::modules_t &policy, int base, bool priority, size_t bytes, size_t blocksize, int minimum) {
+      protection_t result;
+      result.priority = priority;
+      result.percentage = base;
+      const std::array<double, 5> signals {deficit, repair, delay, backlog, double(base)};
+      if (policy.congestion) {
+        result.busy = std::clamp(policy.congestion->run(signals).value_or(0), 0.0, 1.0);
+      }
+      const std::array<double, 6> inputs {deficit, repair, delay, backlog, double(base), result.busy};
+      if (policy.smooth) {
+        result.strength = std::clamp(policy.smooth->run(inputs).value_or(0), 0.0, 1.0);
+      }
+      const auto normal = cost(bytes, blocksize, minimum, base);
+      if (!normal || !base || (!policy.fec_pct && !policy.key_bonus)) {
+        credit = 0;
+        result.baseline = result.parity = normal.value_or(0);
+        return result;
+      }
+      result.baseline = result.parity = *normal;
+      const auto target = policy.fec_pct ? policy.fec_pct->run(inputs).value_or(base) : base * 0.85;
+      const int ordinary = int(std::round(std::clamp(target, std::max(1.0, base * 0.5), double(base))));
+      const double extra = priority && policy.key_bonus ? policy.key_bonus->run(inputs).value_or(0) : 0;
+      // Priority frames keep at least the configured protection. Large frames must
+      // never lose FEC merely because a requested boost would require a fifth block.
+      const int wanted = priority && policy.key_bonus ? base + int(std::round(std::clamp(extra, 0.0, std::min(30.0, 100.0 - base)))) : ordinary;
+      const auto ordinary_cost = cost(bytes, blocksize, minimum, ordinary);
+      for (int pct = wanted; pct >= (wanted > base ? base : wanted); --pct) {
+        const auto required = cost(bytes, blocksize, minimum, pct);
+        if (required && *required <= *normal + credit) {
+          result.percentage = pct;
+          result.parity = *required;
+          result.boosted = priority && policy.key_bonus && *required > ordinary_cost.value_or(*normal);
+          credit = std::min(128, credit + *normal - *required);
+          break;
+        }
+      }
+      return result;
+    }
+
+  private:
+    /** @brief Follow worsening evidence faster than recovery. */
+    static double blend(double previous, double sample) {
+      return previous + (sample - previous) * (sample > previous ? 0.6 : 0.25);
+    }
+
+    std::atomic<unsigned> failures {0}, repairs {0}, latest {0};  ///< Control-to-video counters and latest RTT.
+    std::optional<clock::time_point> start;  ///< Beginning of the sender observation interval.
+    clock::time_point last_ack {};  ///< Expire stale delay evidence.
+    unsigned frames = 0, pending = 0;  ///< Frames and observed sender queue pressure.
+    double deficit = 0, repair = 0, backlog = 0;  ///< Filtered per-frame evidence.
+    double floor_ms = 0, delay = 0;  ///< Recent RTT floor and smoothed excess.
+    int credit = 0;  ///< Saved parity packets, bounded across frames.
+  };
+}  // namespace stream

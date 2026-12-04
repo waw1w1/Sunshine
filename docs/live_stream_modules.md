@@ -65,3 +65,43 @@ sending window. Exclude mixed_versions and partial windows when comparing.
 `log off` suppresses these summaries while retaining the diagnostics API.
 Historical windows retain their formulas. New input sources, native processing
 stages and protocol changes still require a host rebuild and restart.
+
+## Automatic network protection
+
+Run `./tools/stream-live.ps1 -Mode Automatic` to publish the four live rules
+from `tools/automatic.live`. Original restores fixed FEC and no extra pacing.
+Adaptive retains the earlier four-level pacing experiment. Use -Bundle for
+custom policies and -Mode Rollback for the previous accepted bundle.
+
+All four directives are optional and compiled with the rest of the bundle.
+The sender evaluates them before splitting a frame into FEC blocks.
+Replace any expression and republish without reconnecting. The sender retains
+its observations across policy changes. Give feedback several seconds to settle.
+
+| Directive | Output | When omitted |
+| --- | --- | --- |
+| congestion | A score from 0 to 1 | Zero |
+| smooth | A continuous fraction of the 72% spread ceiling, used by budget_us auto_us | Legacy levels when pacing is enabled |
+| fec_pct | Ordinary parity as a percentage of data packets, bounded to half through all of the configured rate | Configured rate, or 85% of it to fund standalone key_bonus |
+| key_bonus | Up to 30 extra percentage points above configured FEC for IDR and reference recovery frames | Same policy as ordinary frames |
+
+All expressions can read base (configured FEC percent), delay (filtered excess
+control RTT in milliseconds), backlog (fraction of dequeues with another frame
+pending), deficit and repair (reported insufficient and recoverable blocks per
+frame, respectively). The last two are partial feedback, bounded to one and
+smoothed every half second with a minimum denominator of eight frames. Silence
+decays the evidence. It does not prove lossless reception. RTT samples expire
+after three seconds. The other three directives also read busy, the congestion
+result. This is a heuristic and cannot identify the actual bottleneck.
+
+Zero configured FEC stays disabled. The host reserves at most 128 saved parity
+packets per client and spends them on priority frames. Costs include per-block
+rounding and negotiated minimum parity. An increase that would require a fifth
+block is reduced. Credit may cross a five-second window, so compare totals over
+an entire run. Switching to Original clears credit. The encoder bitrate stays
+unchanged. This guard does not cap instantaneous traffic.
+
+The network object in each diagnostic window contains average busy and strength,
+ordinary_pct and priority_pct (requested rates before minimum parity), priority
+and boosted frame counts, and planned parity_packets versus static_parity_packets.
+Use strength for continuous pacing and avg_wait_ms for measured timer waits.

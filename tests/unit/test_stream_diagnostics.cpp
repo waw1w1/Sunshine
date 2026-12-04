@@ -50,6 +50,24 @@ namespace {
     EXPECT_TRUE(windows.at(2).at("pacing").at("avg_wait_ms").is_null());
   }
 
+  TEST(StreamDiagnostics, SeparatesPriorityParityFromOrdinaryParity) {
+    diagnostics::session_t session {17, 1920, 1080, 60, started, started_utc};
+    diagnostics::pacing_sample_t sample;
+    sample.protection = {0.25, 0.5, 12, 20, 12, false, false};
+    session.record_send(1, started, started, false, started, sample);
+    sample.protection = {0.75, 1, 28, 20, 28, true, true};
+    session.record_send(2, started, started + 1ms, false, started + 1ms, sample);
+    const auto network = session.snapshot(0, started + 1s).at("windows").at(0).at("network");
+    EXPECT_EQ(network.at("ordinary_pct"), 12);
+    EXPECT_EQ(network.at("priority_pct"), 28);
+    EXPECT_EQ(network.at("priority_frames"), 1);
+    EXPECT_EQ(network.at("boosted_frames"), 1);
+    EXPECT_EQ(network.at("busy"), 0.5);
+    EXPECT_EQ(network.at("strength"), 0.75);
+    EXPECT_EQ(network.at("parity_packets"), 40);
+    EXPECT_EQ(network.at("static_parity_packets"), 40);
+  }
+
   TEST(StreamDiagnostics, SeparatesPipelineStagesAndSkipsMissingCapture) {
     auto session = diagnostics::session_t {17, 2560, 1440, 59.94, started, started_utc};
     session.record_encoded(10, true, started + 4970ms, started + 4990ms);

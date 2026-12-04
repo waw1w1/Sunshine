@@ -7,6 +7,7 @@
 #include "../tests_common.h"
 
 // local includes
+#include "src/stream_adaptation.h"
 #include "src/thread_safe.h"
 #include "src/video_pacing.h"
 
@@ -54,4 +55,78 @@ TEST(VideoPacing, ScalesWithFrameRateBitrateAndFrameSize) {
   pacing.report(true);
   pacing.report(true);
   EXPECT_EQ(pacing.window(now, 24, 500000, 48000), 12ms);
+}
+
+TEST(VideoPacing, ContinuousResponseTracksSeverityAndStaleRtt) {
+  stream::adaptation_t controller;
+  using clock = stream::adaptation_t::clock;
+  const auto start = clock::time_point {10s};
+  auto policy = stream::live::modules_t::compile("v1 test\ncongestion delay 10 / backlog +\nsmooth deficit repair 0.2 * + busy 0.2 * +\nbudget_us auto_us");
+  auto sample = [&]() {
+    return controller.decide(*policy, 20, false, 120000, 1200, 0);
+  };
+  controller.rtt(10);
+  controller.observe(start, false);
+  EXPECT_EQ(sample().strength, 0);
+  controller.report(false);
+  controller.report(true);
+  controller.observe(start + 500ms, true);
+  const auto first = sample();
+  EXPECT_GT(first.strength, 0);
+  EXPECT_LT(first.strength, 0.2);
+  controller.rtt(30);
+  controller.observe(start + 1s, false);
+  EXPECT_EQ(sample().busy, 1);
+  controller.rtt(0);
+  controller.observe(start + 1500ms, false);
+  EXPECT_LT(sample().strength, 0.3);
+  controller.observe(start + 5s, false);
+  EXPECT_EQ(sample().busy, 0);
+  EXPECT_EQ(sample().strength, 0);
+  controller.rtt(40);
+  controller.observe(start + 6s, false);
+  EXPECT_EQ(sample().busy, 0);
+  EXPECT_EQ(stream::video_pacing_t::spread(60, 100000, 48000, 0.36), 6ms);
+}
+
+TEST(VideoPacing, ParityCreditSurvivesRoundingAndFourBlockLimit) {
+  stream::adaptation_t controller;
+  const auto policy = stream::live::modules_t::compile("v1 policy\noriginal\nfec_pct base 2 /\nkey_bonus 30");
+  const auto original = stream::live::modules_t::compile("v1 stock\noriginal");
+  auto choose = [&](bool key, size_t packets) {
+    return controller.decide(*policy, 20, key, packets * 1200, 1200, 2);
+  };
+  EXPECT_EQ(choose(true, 100).percentage, 20);
+  EXPECT_EQ(choose(false, 100).percentage, 10);
+  const auto key = choose(true, 100);
+  EXPECT_TRUE(key.boosted);
+  EXPECT_EQ(key.parity, 30);
+  EXPECT_EQ(choose(false, 4).parity, 2);
+  EXPECT_EQ(controller.decide(*policy, 0, true, 1200, 1200, 2).percentage, 0);
+  EXPECT_EQ(controller.decide(*original, 20, false, 120000, 1200, 2).percentage, 20);
+  EXPECT_FALSE(stream::adaptation_t::cost(849 * 1200, 1200, 2, 20));
+  EXPECT_FALSE(stream::adaptation_t::cost(212 * 1200, 1200, 50, 20));
+  EXPECT_EQ(stream::adaptation_t::cost(213 * 1200 - 1, 1200, 2, 20), 44);
+  int balance = 0;
+  for (size_t n = 1; n <= 848; ++n) {
+    const auto frame = choose(n % 3 == 0 || n == 848, n);
+    EXPECT_GT(frame.parity, 0);
+    balance += frame.baseline - frame.parity;
+    ASSERT_GE(balance, 0);
+  }
+  EXPECT_EQ(choose(true, 848).percentage, 20);
+}
+
+TEST(VideoPacing, IndependentPoliciesAndInvalidFeedbackExpressions) {
+  stream::adaptation_t controller;
+  using stream::live::modules_t;
+  const auto priority = modules_t::compile("v1 priority\noriginal\nkey_bonus 10");
+  EXPECT_EQ(controller.decide(*priority, 20, false, 120000, 1200, 0).percentage, 17);
+  const auto invalid = modules_t::compile("v1 invalid\noriginal\ncongestion 1 0 /\nfec_pct 1 0 /\nkey_bonus 1 0 /");
+  EXPECT_EQ(controller.decide(*invalid, 20, true, 120000, 1200, 0).percentage, 20);
+  const auto ordinary = modules_t::compile("v1 normal\noriginal\nfec_pct 12");
+  EXPECT_EQ(controller.decide(*ordinary, 20, true, 120000, 1200, 0).percentage, 12);
+  EXPECT_THROW(modules_t::compile("v1 bad\noriginal\nsmooth 1"), std::invalid_argument);
+  EXPECT_THROW(modules_t::compile("v1 bad\noriginal\ncongestion busy"), std::invalid_argument);
+  EXPECT_THROW(modules_t::compile("v1 bad\noriginal\nfec_pct 15\nfec_pct 20"), std::invalid_argument);
 }

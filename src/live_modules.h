@@ -127,6 +127,12 @@ namespace stream::live {
 
   /** @brief Immutable set of programs shared by frames and retained diagnostic windows. */
   struct modules_t {
+    static constexpr std::array<std::string_view, 5> signals {"deficit", "repair", "delay", "backlog", "base"};  ///< Smoothed feedback, excess RTT in ms, queue pressure and configured FEC.
+    static constexpr std::array<std::string_view, 6> controls {"deficit", "repair", "delay", "backlog", "base", "busy"};  ///< Signals plus the computed congestion score.
+    std::optional<expression_t> congestion;  ///< Congestion estimate in [0,1].
+    std::optional<expression_t> smooth;  ///< Continuous fraction of the maximum frame spread.
+    std::optional<expression_t> fec_pct;  ///< Target parity percentage for ordinary frames.
+    std::optional<expression_t> key_bonus;  ///< Extra percentage points for protected frames.
     static constexpr std::array<std::string_view, 7> network {"fps", "kbps", "bytes", "packets", "level", "auto_us", "max_batch"};  ///< Frame inputs.
     static constexpr std::array<std::string_view, 9> diagnostics {"sent", "failed", "dropped", "reports", "missing", "insufficient", "wait_ms", "waited", "skips"};  ///< Window inputs.
     std::string version = "original";  ///< Operator-selected build label.
@@ -163,6 +169,14 @@ namespace stream::live {
           mode = true;
         } else if (key == "batch" && !out->batch) {
           out->batch.emplace(line, network);
+        } else if (key == "congestion" && !out->congestion) {
+          out->congestion.emplace(line, signals);
+        } else if (key == "smooth" && !out->smooth) {
+          out->smooth.emplace(line, controls);
+        } else if (key == "fec_pct" && !out->fec_pct) {
+          out->fec_pct.emplace(line, controls);
+        } else if (key == "key_bonus" && !out->key_bonus) {
+          out->key_bonus.emplace(line, controls);
         } else if (key == "log" && !logging && line >> name && (name == "on" || name == "off")) {
           out->log = name == "on";
           logging = true;
@@ -177,7 +191,7 @@ namespace stream::live {
           throw std::invalid_argument("unexpected argument");
         }
       }
-      if (!header || !mode || (!out->budget && out->batch)) {
+      if (!header || !mode || (!out->budget && (out->batch || out->smooth))) {
         throw std::invalid_argument("missing version or incompatible network mode");
       }
       return out;
