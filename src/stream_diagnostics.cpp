@@ -146,6 +146,7 @@ namespace stream::diagnostics {
      */
     struct window_t {
       std::vector<telemetry_t> client_samples;  ///< Bounded per-second reports, grouped by receipt time.
+      nlohmann::json repair_status = nullptr;  ///< Last cumulative Android repair sample in this window.
       bool mixed = false;  ///< Exclude transition windows from algorithm comparisons.
       std::uint32_t priority_frames = 0;  ///< IDR and recovery frames.
       std::uint32_t boosted_frames = 0;  ///< Priority frames with more parity than ordinary frames.
@@ -196,6 +197,8 @@ namespace stream::diagnostics {
     std::int64_t newest = -1;  ///< Highest window index recorded, for rejecting outdated events.
     std::int64_t last_sender_window = -1;  ///< Most recent window with a pacing sample.
     std::optional<std::uint32_t> last_client_seq;  ///< Last accepted sequence for this connection only.
+    std::optional<std::uint32_t> last_repair_seq;  ///< Independent sequence for the second telemetry stream.
+    std::optional<clock::time_point> last_repair_time;  ///< Rate limit diagnostic logging.
     std::array<window_t, window_count> windows {};  ///< Ring of the most recent fixed-duration observations.
 
     /**
@@ -303,10 +306,12 @@ namespace stream::diagnostics {
       return {
         {"module_version", modules ? nlohmann::json(modules->version) : nlohmann::json(nullptr)},
         {"client_samples", std::move(client_samples)},
+        {"client_repair", window.repair_status},
         {"mixed_versions", window.mixed},
         {"pacing_enabled", modules && modules->budget.has_value()},
         {"network", {
                       {"busy", average(protection.busy, window.waits.samples)},
+                      {"load", average(protection.load, window.waits.samples)},
                       {"strength", average(protection.strength, window.waits.samples)},
                       {"ordinary_pct", average(protection.percentage - window.priority_pct, window.waits.samples - window.priority_frames)},
                       {"priority_pct", average(window.priority_pct, window.priority_frames)},
@@ -403,6 +408,7 @@ namespace stream::diagnostics {
         window->totals.modules = pacing->modules;
         const auto &applied = pacing->protection;
         auto &sum = window->totals.protection;
+        sum.load += applied.load;
         sum.busy += applied.busy;
         sum.strength += applied.strength;
         sum.percentage += applied.percentage;
@@ -433,6 +439,46 @@ namespace stream::diagnostics {
         }
       }
     }
+  }
+
+  bool session_t::record_repair_status(std::string_view payload, clock::time_point when) {
+    if (payload.size() != 32) {
+      return false;
+    }
+    const auto word = [&](size_t i) {
+      return boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()) + i * 4);
+    };
+    if (word(0) != 1) {
+      return false;
+    }
+    std::unique_lock lock {state->mutex};
+    const auto seq = word(1);
+    if (state->last_repair_seq) {
+      const auto step = seq - *state->last_repair_seq;
+      if (!step || step >= (std::uint32_t {1} << 31) || when - *state->last_repair_time < 100ms) {
+        return false;
+      }
+    }
+    auto *window = state->window_at(when);
+    if (!window) {
+      return false;
+    }
+    state->last_repair_seq = seq;
+    state->last_repair_time = when;
+    const nlohmann::json report {
+      {"seq", seq},
+      {"received_unix_ms", state->to_unix_ms(when)},
+      {"fec_timeouts", word(2)},
+      {"gap_timeouts", word(3)},
+      {"buffer_rejects", word(4)},
+      {"requested", word(5)},
+      {"completed_after_request", word(6)},
+      {"max_receive_gap_ms", word(7) == telemetry_t::unknown ? nlohmann::json(nullptr) : nlohmann::json(word(7))}
+    };
+    window->repair_status = report;
+    lock.unlock();
+    BOOST_LOG(info) << "Moonlight repair session=" << state->id << " " << report.dump();
+    return true;
   }
 
   bool session_t::record_telemetry(std::string_view payload, clock::time_point when) {

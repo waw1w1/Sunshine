@@ -14,6 +14,7 @@
 
 // lib includes
 #include <boost/endian/arithmetic.hpp>
+#include <boost/endian/conversion.hpp>
 #include <openssl/err.h>
 #include <rs.h>
 
@@ -1268,9 +1269,19 @@ namespace stream {
       }
     });
 
+    server->map(diagnostics::repair_status_type, [](session_t *session, const std::string_view &payload) {
+      if (session->config.controlProtocolType == 13 && session->diagnostics) {
+        session->diagnostics->record_repair_status(payload);
+      }
+    });
+
     // Moonlight sends v1 measurements only after discovering the serverinfo capability.
     server->map(diagnostics::telemetry_type, [](session_t *session, const std::string_view &payload) {
-      if (session->diagnostics && session->diagnostics->record_telemetry(payload) && session->repair.enabled()) {
+      if (!session->diagnostics || !session->diagnostics->record_telemetry(payload)) {
+        return;
+      }
+      session->adaptation.phone(boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()) + 48));
+      if (session->repair.enabled()) {
         const auto stats = session->repair.stats();
         BOOST_LOG(info) << "Video repair totals requested=" << stats.requested << " queued=" << stats.queued << " sent=" << stats.sent << " failed=" << stats.failed << " expired=" << stats.expired;
       }
@@ -1804,6 +1815,7 @@ namespace stream {
       diagnostics::pacing_sample_t pacing;
       pacing.modules = live::registry.current();
       session->adaptation.observe(dequeued, packets->peek());
+      session->adaptation.demand(dequeued, packet->data_size(), session->config.monitor.bitrate);
 
       // Insert space for packet headers
       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
@@ -2411,7 +2423,11 @@ namespace stream {
       platf::set_thread_name("session::repair");
       session->repair.run(stop, [&](const std::string &packet) {
         platf::send_info_t info {nullptr, 0, packet.data(), packet.size(), socket, address, session->video.peer.port(), session->localAddress};
-        return platf::send(info);
+        const bool sent = platf::send(info);
+        if (sent) {
+          session->adaptation.resent(packet.size());
+        }
+        return sent;
       });
     }};
     BOOST_LOG(debug) << "Start capturing Video"sv;

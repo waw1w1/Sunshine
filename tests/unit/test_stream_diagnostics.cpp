@@ -44,6 +44,26 @@ namespace {
     return payload;
   }
 
+  TEST(StreamDiagnostics, ValidatesIndependentRepairCountersAndUnknownGap) {
+    diagnostics::session_t session {1, 1920, 1080, 120, started, started_utc};
+    auto message = client_report(5).substr(0, 32);
+    message.replace(28, 4, 4, static_cast<char>(0xff));
+    EXPECT_FALSE(session.record_repair_status("", started));
+    EXPECT_FALSE(session.record_repair_status(std::string(32, 0), started));
+    EXPECT_TRUE(session.record_repair_status(message, started));
+    EXPECT_TRUE(session.record_telemetry(client_report(5), started));
+    EXPECT_FALSE(session.record_repair_status(message, started + 1s));
+    EXPECT_FALSE(session.record_repair_status(client_report(4).substr(0, 32), started + 1s));
+    EXPECT_FALSE(session.record_repair_status(client_report(6).substr(0, 32), started + 50ms));
+    EXPECT_TRUE(session.record_repair_status(client_report(6).substr(0, 32), started + 5s));
+    const auto windows = session.snapshot(0, started + 6s).at("windows");
+    EXPECT_TRUE(windows[0]["client_repair"]["max_receive_gap_ms"].is_null());
+    EXPECT_EQ(windows[1]["client_repair"]["seq"], 6);
+    EXPECT_EQ(windows[1]["client_repair"]["max_receive_gap_ms"], 315);
+    session.close(started + 6s);
+    EXPECT_FALSE(session.record_repair_status(client_report(7).substr(0, 32), started + 7s));
+  }
+
   TEST(StreamDiagnostics, ReadsMoonlightMeasurementsWithoutMixingClientSessions) {
     diagnostics::session_t session {17, 1920, 1080, 120, started, started_utc};
     EXPECT_TRUE(session.record_telemetry(client_report(0xffffffffu), started + 1s));

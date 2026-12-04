@@ -1,0 +1,12 @@
+v1 responsive
+# load = video + retransmissions divided by the target video bitrate.
+congestion delay 15 / backlog 3 * + 1 min
+smooth deficit 5 * repair 0.30 * + phone_loss 2 * + busy 0.2 * + 0.55 max 1 min
+budget_us 240000 fps / auto_us max 3000 min
+batch packets 9 / 1 max
+# Save extra capacity for repairs under heavy video load. Never change the encoder.
+fec_pct base
+fec_extra 0.95 load - 65 * 0 max phone_loss 25 * 5 min + 1 busy 0.65 * - * 40 min
+log on
+metric insufficient_per_1000_sent insufficient 1000 * sent /
+metric missing_per_1000_sent missing 1000 * sent /

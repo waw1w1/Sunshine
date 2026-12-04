@@ -168,3 +168,25 @@ or the larger automatic estimate, capped at 6 ms. This can increase traffic
 by roughly a third compared with 20% parity at the same video bitrate, before
 rounding, retransmissions and headers. It cannot guarantee delivery during
 an outage. Roll back if queueing, stalls or phone loss increase.
+
+## Responsive profile and repair observations
+
+Use `./tools/stream-live.ps1 -Mode Responsive` for an extra pacing target of
+at most 3 ms. This profile uses two additional inputs to the live smooth,
+fec_pct, fec_extra and key_bonus expressions. The load input tracks compressed
+video and successfully submitted repair bytes over 125 ms intervals relative
+to the encoder target. It excludes parity, headers, unrelated traffic and
+audio, so it is not a direct measurement of capacity. The phone_loss input
+tracks the filtered client loss fraction from valid 0x5510 samples. It expires
+to a neutral contribution after three seconds. This does not change raw loss
+statistics or turn missing reports into zero loss in diagnostics.
+
+On repair-capable streams Android 12.2.16 also sends encrypted control message
+0x5512. Its eight network-order 32-bit words are version (1), sequence, cumulative
+FEC timeouts, whole-group timeouts, queue capacity rejections, requested packets,
+groups completed following a request, and the largest receive gap in milliseconds
+during the reporting interval (0xffffffff when unknown). Group completion after a
+request does not prove a resend caused recovery. Use the latest client_repair
+entry per diagnostic window or the Moonlight repair session log. Compare deltas
+within one connection only. Client deadlines and host pacing budgets exclude
+unrelated network, scheduling, decoding and display latency.

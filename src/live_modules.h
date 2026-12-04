@@ -128,7 +128,7 @@ namespace stream::live {
   /** @brief Immutable set of programs shared by frames and retained diagnostic windows. */
   struct modules_t {
     static constexpr std::array<std::string_view, 5> signals {"deficit", "repair", "delay", "backlog", "base"};  ///< Smoothed feedback, excess RTT in ms, queue pressure and configured FEC.
-    static constexpr std::array<std::string_view, 6> controls {"deficit", "repair", "delay", "backlog", "base", "busy"};  ///< Signals plus the computed congestion score.
+    static constexpr std::array<std::string_view, 8> controls {"deficit", "repair", "delay", "backlog", "base", "busy", "load", "phone_loss"};  ///< Signals, congestion, relative video load and recent client loss fraction.
     std::optional<expression_t> congestion;  ///< Congestion estimate in [0,1].
     std::optional<expression_t> smooth;  ///< Continuous fraction of the maximum frame spread.
     std::optional<expression_t> fec_pct;  ///< Target parity percentage for ordinary frames.

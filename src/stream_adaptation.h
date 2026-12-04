@@ -31,12 +31,53 @@ namespace stream {
     int parity = 0;  ///< Planned parity packets after rounding and the client minimum.
     bool priority = false;  ///< IDR or recovery frame.
     bool boosted = false;  ///< Priority actually purchased more parity than ordinary protection.
+    double load = 0;  ///< Video plus repair bytes relative to the encoder target.
   };
 
   /** @brief Collect partial client feedback without treating a missing report as proof of delivery. */
   class adaptation_t {
   public:
     using clock = std::chrono::steady_clock;  ///< Same time base as the video sender.
+
+    /** @brief Publish one validated phone frame-loss sample in hundredths of a percent. */
+    void phone(std::uint32_t hundredths) {
+      if (hundredths <= 10000) {
+        latest_loss.store(hundredths, std::memory_order_relaxed);
+      }
+    }
+
+    /** @brief Include resend traffic in the next sender load estimate. */
+    void resent(size_t bytes) {
+      retry_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+
+    /** @brief Track 125 ms of actual compressed video and retransmission demand, excluding discretionary parity. */
+    void demand(clock::time_point now, size_t bytes, int kbps) {
+      using namespace std::chrono_literals;
+      if (!load_start) {
+        load_start = now;
+      }
+      const auto elapsed = now - *load_start;
+      if (elapsed >= 125ms) {
+        const auto total = original_bytes + retry_bytes.exchange(0, std::memory_order_relaxed);
+        if (kbps > 0 && elapsed <= 1s) {
+          const double sample = total * 8.0 / std::chrono::duration<double, std::milli>(elapsed).count() / kbps;
+          load = blend(load, std::min(3.0, sample));
+        } else {
+          load = 1;
+        }
+        original_bytes = 0;
+        load_start = now;
+      }
+      original_bytes += bytes;
+      const auto loss = latest_loss.exchange(10001, std::memory_order_relaxed);
+      if (loss <= 10000) {
+        phone_loss = blend(phone_loss, loss / 10000.0);
+        phone_time = now;
+      } else if (now - phone_time > 3s) {
+        phone_loss = 0;
+      }
+    }
 
     /** @brief Count one deduplicated block with missing video data on the control thread. */
     void report(bool insufficient) {
@@ -119,7 +160,8 @@ namespace stream {
       if (policy.congestion) {
         result.busy = std::clamp(policy.congestion->run(signals).value_or(0), 0.0, 1.0);
       }
-      const std::array<double, 6> inputs {deficit, repair, delay, backlog, double(base), result.busy};
+      result.load = load;
+      const std::array<double, 8> inputs {deficit, repair, delay, backlog, double(base), result.busy, load, phone_loss};
       if (policy.smooth) {
         result.strength = std::clamp(policy.smooth->run(inputs).value_or(0), 0.0, 1.0);
       }
@@ -170,6 +212,12 @@ namespace stream {
     }
 
     std::atomic<unsigned> failures {0}, repairs {0}, latest {0};  ///< Control-to-video counters and latest RTT.
+    std::atomic<std::uint32_t> latest_loss {10001};  ///< Phone-to-video mailbox, 10001 denotes no update.
+    std::atomic<size_t> retry_bytes {0};  ///< Wire bytes sent by the repair worker.
+    std::optional<clock::time_point> load_start;  ///< Start of a load sampling interval.
+    clock::time_point phone_time {};  ///< Last usable phone sample arrival.
+    size_t original_bytes = 0;  ///< Sum of encoder output bytes in the current interval.
+    double load = 1, phone_loss = 0;  ///< Filtered sender demand and observed phone loss.
     std::optional<clock::time_point> start;  ///< Beginning of the sender observation interval.
     clock::time_point last_ack {};  ///< Expire stale delay evidence.
     unsigned frames = 0, pending = 0;  ///< Frames and observed sender queue pressure.

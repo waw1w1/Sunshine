@@ -132,6 +132,28 @@ TEST(VideoPacing, ExtraParityDoesNotRenegotiateBitrateOrDisableLargeFrameProtect
   EXPECT_THROW(stream::live::modules_t::compile("v1 bad\noriginal\nfec_extra 1\nfec_extra 2"), std::invalid_argument);
 }
 
+TEST(VideoPacing, LiveRulesUseMeasuredDemandAndExpirePhoneLoss) {
+  stream::adaptation_t controller;
+  const auto start = stream::adaptation_t::clock::time_point {10s};
+  const auto policy = stream::live::modules_t::compile("v1 rate\nbudget_us auto_us\nsmooth phone_loss\nfec_extra 1 load - 40 *");
+  auto read = [&]() {
+    return controller.decide(*policy, 20, false, 120000, 1200, 0);
+  };
+  controller.phone(5000);
+  controller.demand(start, 31250, 4000);
+  EXPECT_DOUBLE_EQ(read().strength, 0.3);
+  controller.phone(0xffffffffu);
+  controller.demand(start + 125ms, 31250, 4000);
+  EXPECT_DOUBLE_EQ(read().load, 0.875);
+  EXPECT_EQ(read().percentage, 25);
+  controller.resent(31250);
+  controller.demand(start + 250ms, 0, 4000);
+  EXPECT_GT(read().load, 0.875);
+  controller.demand(start + 4s, 0, 0);
+  EXPECT_DOUBLE_EQ(read().strength, 0);
+  EXPECT_DOUBLE_EQ(read().load, 1);
+}
+
 TEST(VideoPacing, IndependentPoliciesAndInvalidFeedbackExpressions) {
   stream::adaptation_t controller;
   using stream::live::modules_t;

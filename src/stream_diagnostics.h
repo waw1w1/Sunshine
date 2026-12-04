@@ -20,6 +20,7 @@
 
 namespace stream::diagnostics {
   constexpr std::uint16_t telemetry_type = 0x5510;  ///< Moonlight client measurement control message.
+  constexpr std::uint16_t repair_status_type = 0x5512;  ///< Client repair diagnostics control message.
   using clock = std::chrono::steady_clock;  ///< Monotonic clock used to measure pipeline timings.
 
   /** @brief Measurements of optional pacing only, excluding the original rate guard. */
@@ -102,6 +103,9 @@ namespace stream::diagnostics {
      * @return True when the report was retained.
      */
     bool record_telemetry(std::string_view payload, clock::time_point when = clock::now());
+
+    /** @brief Retain the last cumulative phone repair counters for each window. */
+    bool record_repair_status(std::string_view payload, clock::time_point when = clock::now());
 
     /**
      * @brief Record one distinct client-reported FEC block.
