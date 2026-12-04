@@ -1256,6 +1256,13 @@ namespace stream {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
     });
 
+    // Moonlight sends v1 measurements only after discovering the serverinfo capability.
+    server->map(diagnostics::telemetry_type, [](session_t *session, const std::string_view &payload) {
+      if (session->diagnostics) {
+        session->diagnostics->record_telemetry(payload);
+      }
+    });
+
     // The same type is used in the opposite direction for RGB LED feedback.
     server->map(SS_FRAME_FEC_PTYPE, [](session_t *session, const std::string_view &payload) {
       if (const auto evidence = session->control.client_fec_feedback.accept(payload)) {

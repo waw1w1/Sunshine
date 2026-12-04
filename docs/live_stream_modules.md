@@ -105,3 +105,30 @@ The network object in each diagnostic window contains average busy and strength,
 ordinary_pct and priority_pct (requested rates before minimum parity), priority
 and boosted frame counts, and planned parity_packets versus static_parity_packets.
 Use strength for continuous pacing and avg_wait_ms for measured timer waits.
+
+## Moonlight Android telemetry v1
+
+A host advertising `SunshineTelemetryVersion=1` in serverinfo accepts the
+client-to-host control message `0x5510` on the existing stream. Android sends
+one best-effort encrypted message per second, independently of the overlay.
+Older clients can stream without sending anything. No extra listener is needed.
+
+The payload consists of fourteen unsigned 32-bit words in network byte order.
+The first three are version (1), sequence (wraps modulo 2^32 per connection)
+and actual interval in milliseconds. Remaining fields use 0xffffffff for
+unknown. In order they are lost frames, total frames, incoming FPS × 100,
+rendered FPS × 100, decode ms × 100, RTT ms × 100, jitter ms × 100, largest
+frame-number gap in frames, largest render interval in ms, network loss
+percent × 100 and age of the latest incoming frame in ms. The render interval
+measures renderer output submissions, including an unfinished gap, not display
+scanout. Sequence gaps indicate missing reports, not missing video frames.
+
+The Troubleshooting page polls active sessions every second. The host tags
+samples with its UTC receipt time and keeps up to eight reports per five-second
+window in `client_samples`. The admin export and local log lines beginning with
+`Moonlight telemetry session=` expose the individual samples. The live view
+hides measurements after three seconds without a fresh report. Frame age is
+separate: a live report can describe several seconds without a video frame.
+Use the sum of lost frames divided by the sum of total frames over reported,
+non-overlapping Android intervals. No frames means unknown loss. Compare
+render gaps separately. These observations do not change the live policy.

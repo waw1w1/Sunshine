@@ -12,6 +12,7 @@
 #include <vector>
 
 // lib includes
+#include <boost/endian/conversion.hpp>
 #include <nlohmann/json.hpp>
 
 // local includes
@@ -26,6 +27,55 @@ namespace stream::diagnostics {
     constexpr auto window_duration = 5000ms;  ///< Width of each monotonic time window.
     constexpr auto window_count = 720;  ///< Number of windows retained per session (one hour).
     constexpr auto recent_session_count = 4;  ///< Maximum number of ended sessions retained.
+
+    /** @brief One Moonlight display-side measurement. Rolling intervals can overlap. */
+    struct telemetry_t {
+      static constexpr auto unknown = std::numeric_limits<std::uint32_t>::max();  ///< Unavailable measurement on the wire.
+      std::array<std::uint32_t, 14> fields {};  ///< Decoded v1 words in protocol order.
+      clock::time_point received {};  ///< Arrival on the host's monotonic timeline.
+
+      /** @brief Reject malformed layouts and inconsistent frame counts before advancing the sequence. */
+      bool decode(std::string_view payload) {
+        if (payload.size() != fields.size() * 4) {
+          return false;
+        }
+        for (size_t i = 0; i < fields.size(); ++i) {
+          fields[i] = boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()) + i * 4);
+        }
+        return fields[0] == 1 && fields[2] != 0 && fields[2] != unknown &&
+               (fields[3] == unknown || fields[4] == unknown || fields[3] <= fields[4]) &&
+               (fields[12] == unknown || fields[12] <= 10000);
+      }
+
+      /** @brief Preserve unavailable fields as null, including an unknown sample age. */
+      nlohmann::json json(std::int64_t received_ms) const {
+        const auto value = [&](size_t index, bool scaled = false) -> nlohmann::json {
+          if (fields[index] == unknown) {
+            return nullptr;
+          }
+          if (scaled) {
+            return fields[index] / 100.0;
+          }
+          return fields[index];
+        };
+        return {
+          {"received_unix_ms", received_ms},
+          {"seq", fields[1]},
+          {"window_ms", fields[2]},
+          {"lost_frames", value(3)},
+          {"total_frames", value(4)},
+          {"received_fps", value(5, true)},
+          {"rendered_fps", value(6, true)},
+          {"decode_ms", value(7, true)},
+          {"rtt_ms", value(8, true)},
+          {"jitter_ms", value(9, true)},
+          {"max_consecutive_lost", value(10)},
+          {"max_render_gap_ms", value(11)},
+          {"loss_percent", value(12, true)},
+          {"sample_age_ms", value(13)}
+        };
+      }
+    };
 
     // Millisecond upper bounds. Finer buckets cover the usual per-frame delays.
     constexpr auto latency_bounds_ms = std::to_array<int>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 25, 30, 40, 50, 65, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1500, 2000, 3000, 5000, 10000, 20000, 60000});  ///< Per-window histogram bounds for estimating the 95th percentile.
@@ -95,6 +145,7 @@ namespace stream::diagnostics {
      * @brief Measurements and counters for one session time window.
      */
     struct window_t {
+      std::vector<telemetry_t> client_samples;  ///< Bounded per-second reports, grouped by receipt time.
       bool mixed = false;  ///< Exclude transition windows from algorithm comparisons.
       std::uint32_t priority_frames = 0;  ///< IDR and recovery frames.
       std::uint32_t boosted_frames = 0;  ///< Priority frames with more parity than ordinary frames.
@@ -144,6 +195,7 @@ namespace stream::diagnostics {
     std::optional<clock::time_point> ended;  ///< End time for the live stream.
     std::int64_t newest = -1;  ///< Highest window index recorded, for rejecting outdated events.
     std::int64_t last_sender_window = -1;  ///< Most recent window with a pacing sample.
+    std::optional<std::uint32_t> last_client_seq;  ///< Last accepted sequence for this connection only.
     std::array<window_t, window_count> windows {};  ///< Ring of the most recent fixed-duration observations.
 
     /**
@@ -220,6 +272,10 @@ namespace stream::diagnostics {
      */
     nlohmann::json window_json(const window_t &window) const {
       const auto start = started + window.index * window_duration;
+      auto client_samples = nlohmann::json::array();
+      for (const auto &sample : window.client_samples) {
+        client_samples.push_back(sample.json(to_unix_ms(sample.received)));
+      }
       const auto &modules = window.totals.modules;
       const auto &protection = window.totals.protection;
       const auto average = [](double sum, unsigned count) {
@@ -246,6 +302,7 @@ namespace stream::diagnostics {
       }
       return {
         {"module_version", modules ? nlohmann::json(modules->version) : nlohmann::json(nullptr)},
+        {"client_samples", std::move(client_samples)},
         {"mixed_versions", window.mixed},
         {"pacing_enabled", modules && modules->budget.has_value()},
         {"network", {
@@ -376,6 +433,32 @@ namespace stream::diagnostics {
         }
       }
     }
+  }
+
+  bool session_t::record_telemetry(std::string_view payload, clock::time_point when) {
+    telemetry_t sample;
+    if (!sample.decode(payload)) {
+      return false;
+    }
+    sample.received = when;
+    {
+      std::lock_guard lock {state->mutex};
+      if (state->last_client_seq) {
+        const auto delta = sample.fields[1] - *state->last_client_seq;
+        if (!delta || delta >= (std::uint32_t {1} << 31)) {
+          return false;
+        }
+      }
+      auto *window = state->window_at(when);
+      if (!window || window->client_samples.size() >= 8) {
+        return false;
+      }
+      window->client_samples.push_back(sample);
+      state->last_client_seq = sample.fields[1];
+    }
+    // Keep reporting even when video stops and no send completion closes the window.
+    BOOST_LOG(info) << "Moonlight telemetry session=" << state->id << " " << sample.json(state->to_unix_ms(when)).dump();
+    return true;
   }
 
   void session_t::record_client_fec_block(std::uint16_t missing_data_packets, bool insufficient_shards, clock::time_point when) {

@@ -601,6 +601,18 @@
     "third_party_notice": "Third Party Notice"
   },
   "stream_diagnostics": {
+    "client_title": "Moonlight · Client measurements",
+    "client_missing": "No client measurements received for this period. Frame loss is unknown.",
+    "client_stale": "Client measurements are out of date. Waiting for a fresh sample.",
+    "client_loss_percent": "Network frame loss",
+    "client_received_fps": "Incoming frames",
+    "client_rendered_fps": "Rendered frames",
+    "client_decode_ms": "Decode time",
+    "client_rtt_ms": "Round trip",
+    "client_jitter_ms": "Jitter",
+    "client_max_consecutive_lost": "Most consecutive lost frames",
+    "client_max_render_gap_ms": "Longest render gap",
+    "client_time": "Received at {time} UTC · Window {duration} ms · Last incoming frame {age} ms before report",
     "title": "Stream diagnostics",
     "download": "Download history (JSON)",
     "description": "Match a stall on Moonlight to a host time window below. Times use UTC. P95 estimates the time within which 95% of the samples finished.",

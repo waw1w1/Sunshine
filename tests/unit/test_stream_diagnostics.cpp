@@ -7,10 +7,12 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -29,6 +31,88 @@ namespace {
   constexpr diagnostics::clock::time_point started {25s};  ///< Fixed monotonic start for deterministic timing tests.
   constexpr std::chrono::system_clock::time_point started_utc {1'750'000'000'000ms};  ///< Corresponding wall-clock start time.
   constexpr auto start_unix_ms = 1'750'000'000'000;  ///< Unix timestamp of the test session start, in milliseconds.
+
+  /** @brief Build a network-order sample with configurable sequence and values. */
+  std::string client_report(std::uint32_t seq, std::uint32_t lost = 3, std::uint32_t loss = 250) {
+    const std::array<std::uint32_t, 14> words {1, seq, 1000, lost, 120, 11700, 11550, 315, 2310, 0xffffffffu, 2, 44, loss, 75};
+    std::string payload;
+    for (auto word : words) {
+      for (int shift = 24; shift >= 0; shift -= 8) {
+        payload.push_back(static_cast<char>(word >> shift));
+      }
+    }
+    return payload;
+  }
+
+  TEST(StreamDiagnostics, ReadsMoonlightMeasurementsWithoutMixingClientSessions) {
+    diagnostics::session_t session {17, 1920, 1080, 120, started, started_utc};
+    EXPECT_TRUE(session.record_telemetry(client_report(0xffffffffu), started + 1s));
+    EXPECT_TRUE(session.record_telemetry(client_report(0, 0, 0), started + 2s));
+    EXPECT_FALSE(session.record_telemetry(client_report(0), started + 3s));
+    EXPECT_FALSE(session.record_telemetry(client_report(0xffffffffu), started + 3s));
+    EXPECT_TRUE(session.record_telemetry(client_report(2, 0xffffffffu, 0xffffffffu), started + 5s));
+    const auto windows = session.snapshot(0, started + 6s).at("windows");
+    const auto &reports = windows.at(0).at("client_samples");
+    ASSERT_EQ(reports.size(), 2);
+    const auto &sample = reports.at(0);
+    EXPECT_EQ(sample.at("received_unix_ms"), start_unix_ms + 1000);
+    EXPECT_EQ(sample.at("seq"), 0xffffffffu);
+    EXPECT_EQ(sample.at("loss_percent"), 2.5);
+    EXPECT_EQ(sample.at("rendered_fps"), 115.5);
+    EXPECT_EQ(sample.at("received_fps"), 117);
+    EXPECT_EQ(sample.at("decode_ms"), 3.15);
+    EXPECT_EQ(sample.at("rtt_ms"), 23.1);
+    EXPECT_TRUE(sample.at("jitter_ms").is_null());
+    EXPECT_EQ(sample.at("max_consecutive_lost"), 2);
+    EXPECT_EQ(sample.at("max_render_gap_ms"), 44);
+    EXPECT_EQ(sample.at("sample_age_ms"), 75);
+    EXPECT_EQ(reports.at(1).at("loss_percent"), 0);
+    EXPECT_TRUE(windows.at(1).at("client_samples").at(0).at("loss_percent").is_null());
+    session.close(started + 6s);
+    EXPECT_FALSE(session.record_telemetry(client_report(3), started + 7s));
+    diagnostics::session_t next {18, 1920, 1080, 120, started, started_utc};
+    EXPECT_TRUE(next.record_telemetry(client_report(0), started));
+  }
+
+  TEST(StreamDiagnostics, AcceptsAndroidEncoderSamplesDuringPlaybackAndStalls) {
+    // Byte-for-byte output of Android TelemetryWindow with a deterministic clock.
+    constexpr char playback[] = "\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03\xe8\x00\x00\x00\x02\x00\x00\x00\x32\x00\x00\x12\xc0\x00\x00\x12\xc0\x00\x00\x01\x90\x00\x00\x04\xb0\x00\x00\x01\x2c\x00\x00\x00\x02\x00\x00\x00\x28\x00\x00\x01\x90\x00\x00\x00\x28";
+    constexpr char stalled[] = "\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x03\xe8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x04\x10\xff\xff\xff\xff\x00\x00\x04\x10";
+    constexpr char waiting[] = "\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04\xb0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff";
+    diagnostics::session_t first {1, 1920, 1080, 60, started, started_utc};
+    diagnostics::session_t second {2, 1920, 1080, 60, started, started_utc};
+    ASSERT_TRUE(first.record_telemetry({playback, sizeof(playback) - 1}, started + 1s));
+    ASSERT_TRUE(first.record_telemetry({stalled, sizeof(stalled) - 1}, started + 2s));
+    ASSERT_TRUE(second.record_telemetry({waiting, sizeof(waiting) - 1}, started + 1200ms));
+    const auto samples = first.snapshot(1, started + 2s).at("windows").at(0).at("client_samples");
+    EXPECT_EQ(samples.at(0).at("lost_frames"), 2);
+    EXPECT_EQ(samples.at(0).at("total_frames"), 50);
+    EXPECT_EQ(samples.at(0).at("loss_percent"), 4);
+    EXPECT_EQ(samples.at(0).at("received_fps"), 48);
+    EXPECT_EQ(samples.at(0).at("jitter_ms"), 3);
+    EXPECT_EQ(samples.at(1).at("max_render_gap_ms"), 1040);
+    EXPECT_TRUE(samples.at(1).at("loss_percent").is_null());
+    EXPECT_TRUE(second.snapshot(1, started + 2s).at("windows").at(0).at("client_samples").at(0).at("max_render_gap_ms").is_null());
+  }
+
+  TEST(StreamDiagnostics, RejectsMalformedAndExcessReportsWithoutConsumingSequence) {
+    diagnostics::session_t session {1, 1920, 1080, 60, started, started_utc};
+    EXPECT_FALSE(session.record_telemetry("", started));
+    EXPECT_FALSE(session.record_telemetry(client_report(1) + "x", started));
+    EXPECT_FALSE(session.record_telemetry(client_report(1, 121), started));
+    EXPECT_FALSE(session.record_telemetry(client_report(1, 1, 10001), started));
+    auto invalid = client_report(1);
+    invalid[3] = 2;
+    EXPECT_FALSE(session.record_telemetry(invalid, started));
+    invalid[3] = 1;
+    invalid.replace(8, 4, 4, '\0');
+    EXPECT_FALSE(session.record_telemetry(invalid, started));
+    for (int i = 1; i <= 8; ++i) {
+      EXPECT_TRUE(session.record_telemetry(client_report(i), started));
+    }
+    EXPECT_FALSE(session.record_telemetry(client_report(9), started));
+    EXPECT_TRUE(session.record_telemetry(client_report(9), started + 5s));
+  }
 
   TEST(StreamDiagnostics, MeasuresOptionalWaitAndQueueBypassAcrossWindows) {
     diagnostics::session_t session {17, 1920, 1080, 60, started, started_utc};

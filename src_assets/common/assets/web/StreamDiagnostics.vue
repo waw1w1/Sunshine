@@ -43,6 +43,23 @@
           </button>
           <span class="pb-2">{{ session.width }} × {{ session.height }} · {{ session.negotiated_fps }} FPS</span>
         </div>
+        <section v-if="windowData" class="border rounded p-3 mb-3">
+          <h3 class="h6">{{ $t('stream_diagnostics.client_title') }}</h3>
+          <p v-if="!clientSample" class="mb-0 text-muted">{{ $t('stream_diagnostics.client_missing') }}</p>
+          <p v-else-if="clientStale" class="mb-0 text-warning">{{ $t('stream_diagnostics.client_stale') }}</p>
+          <template v-else>
+            <div class="row row-cols-2 row-cols-md-4 g-2">
+              <div v-for="[name, unit] in clientFields" :key="name" class="col">
+                <div class="small text-muted">{{ $t('stream_diagnostics.client_' + name) }}</div>
+                <strong>{{ clientValue(name, unit) }}</strong>
+              </div>
+            </div>
+            <p class="small text-muted mt-2 mb-0">{{ $t('stream_diagnostics.client_time', {
+              time: utc(clientSample.received_unix_ms, false, true), duration: clientSample.window_ms,
+              age: clientSample.sample_age_ms ?? '—',
+            }) }}</p>
+          </template>
+        </section>
         <p v-if="!windowData" class="text-muted">{{ $t(historyMode && eventTime ? 'stream_diagnostics.no_matching_time' : 'stream_diagnostics.no_samples') }}</p>
         <template v-else>
           <div class="table-responsive">
@@ -99,6 +116,10 @@ export default {
   data() {
     return {
       stages, snapshot: null, failed: false, selectedSession: '', selectedWindow: '',
+      clientFields: [
+        ['loss_percent', '%'], ['received_fps', ' FPS'], ['rendered_fps', ' FPS'], ['decode_ms', ' ms'],
+        ['rtt_ms', ' ms'], ['jitter_ms', ' ms'], ['max_consecutive_lost', ''], ['max_render_gap_ms', ' ms'],
+      ],
       historyMode: false, eventTime: '',
       timer: null, request: null, stopped: false,
     }
@@ -127,6 +148,21 @@ export default {
       }
       return this.windows.find(w => w.start_unix_ms === this.selectedWindow) || this.windows[0]
     },
+    clientLive() {
+      return this.session?.active && !this.historyMode && this.selectedWindow === ''
+    },
+    clientSample() {
+      // A host window may have just rolled over before the next phone sample.
+      const block = this.clientLive ? this.windows.find(w => w.client_samples?.length) : this.windowData
+      return block?.client_samples?.at(-1)
+    },
+    clientStale() {
+      const sample = this.clientSample
+      if (!sample) return false
+      const elapsed = this.clientLive ? this.snapshot.generated_at_unix_ms - sample.received_unix_ms : 0
+      // sample_age_ms measures time since the last incoming frame, even during a live stall.
+      return (this.clientLive && this.failed) || elapsed > 3000
+    },
     hints() {
       const w = this.windowData
       const budget = 1000 / this.session.negotiated_fps
@@ -151,6 +187,12 @@ export default {
     document.removeEventListener('visibilitychange', this.onVisibility)
   },
   methods: {
+    /** @brief Preserve hundredths of a percent so a small loss never appears as zero. */
+    clientValue(name, unit) {
+      const value = this.clientSample[name]
+      if (!Number.isFinite(value)) return '—'
+      return (unit === '%' ? value.toFixed(2) : unit ? this.ms(value) : String(value)) + unit
+    },
     /** @brief Format null samples distinctly from a measured zero. */
     ms(value) { return Number.isFinite(value) ? value.toFixed(1) : '—' },
     /** @brief Show host wall-clock time without applying the browser's time zone. */
@@ -200,7 +242,7 @@ export default {
         if (!this.stopped) this.failed = true
       } finally {
         this.request = null
-        if (!this.stopped && !document.hidden && !this.historyMode) this.timer = setTimeout(this.refresh, 5000)
+        if (!this.stopped && !document.hidden && !this.historyMode) this.timer = setTimeout(this.refresh, this.session?.active ? 1000 : 5000)
       }
     },
   },

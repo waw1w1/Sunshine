@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 // lib includes
 #include <nlohmann/json_fwd.hpp>
@@ -18,6 +19,7 @@
 #include "stream_adaptation.h"
 
 namespace stream::diagnostics {
+  constexpr std::uint16_t telemetry_type = 0x5510;  ///< Moonlight client measurement control message.
   using clock = std::chrono::steady_clock;  ///< Monotonic clock used to measure pipeline timings.
 
   /** @brief Measurements of optional pacing only, excluding the original rate guard. */
@@ -92,6 +94,14 @@ namespace stream::diagnostics {
      * @param pacing Optional sender measurements for this frame.
      */
     void record_send(std::uint32_t frame_index, clock::time_point dequeued, std::optional<clock::time_point> last_send, bool failed, clock::time_point when = clock::now(), std::optional<pacing_sample_t> pacing = std::nullopt);
+
+    /**
+     * @brief Accept one bounded, sequenced client telemetry sample from this session.
+     * @param payload Fourteen big-endian words, excluding the control header.
+     * @param when Host receipt time.
+     * @return True when the report was retained.
+     */
+    bool record_telemetry(std::string_view payload, clock::time_point when = clock::now());
 
     /**
      * @brief Record one distinct client-reported FEC block.

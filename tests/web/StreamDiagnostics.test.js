@@ -38,6 +38,32 @@ afterEach(() => {
   vi.useRealTimers()
 })
 describe('stream diagnostics', () => {
+  it('shows fresh client values across a boundary and hides stale values', async () => {
+    const sample = { received_unix_ms: at + 4900, sample_age_ms: 200, window_ms: 1000, loss_percent: 0.01,
+      received_fps: 119, rendered_fps: 112.5, jitter_ms: null, max_consecutive_lost: 3 }
+    const windows = [windowAt(at, { client_samples: [sample] }), windowAt(at + 5000)]
+    const result = time => ({ ok: true, json: async () => ({ generated_at_unix_ms: at + time, sessions: [session(1, true, windows)] }) })
+    await show(vi.fn().mockResolvedValueOnce(result(5100)).mockResolvedValue(result(8000)))
+    expect(wrapper.text()).toContain('0.01%')
+    expect(wrapper.text()).toContain('112.5 FPS')
+    expect(wrapper.text()).toContain('Jitter—')
+    await wrapper.vm.refresh()
+    expect(wrapper.text()).toContain('out of date')
+    expect(wrapper.text()).not.toContain('0.01%')
+    await wrapper.findAll('select')[1].setValue(String(at))
+    expect(wrapper.text()).toContain('0.01%')
+    await wrapper.findAll('select')[1].setValue(String(at + 5000))
+    expect(wrapper.text()).toContain('Frame loss is unknown')
+  })
+  it('keeps a fresh stall report visible even if the last frame was several seconds ago', async () => {
+    const sample = { received_unix_ms: at, sample_age_ms: 5500, max_render_gap_ms: 5520, loss_percent: null, received_fps: 0 }
+    await show(vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+      generated_at_unix_ms: at + 500, sessions: [session(1, true, [windowAt(at, { client_samples: [sample] })])],
+    }) }))
+    expect(wrapper.text()).toContain('5520.0 ms')
+    expect(wrapper.text()).toContain('0.0 FPS')
+    expect(wrapper.text()).not.toContain('0.00%')
+  })
   it('shows the latest active session and an older ended session without mixing measurements', async () => {
     await show(vi.fn().mockResolvedValue(ok([
       session(1, false, [windowAt(at)]),
