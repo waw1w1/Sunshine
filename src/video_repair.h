@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <stop_token>
@@ -21,6 +22,9 @@
 
 // lib includes
 #include <boost/endian/conversion.hpp>
+
+// local includes
+#include "live_modules.h"
 
 namespace stream {
   /** @brief Hold recent wire datagrams only after the client opts in on encrypted control. */
@@ -38,7 +42,74 @@ namespace stream {
       std::uint64_t sent = 0;  ///< Successful local sends.
       std::uint64_t failed = 0;  ///< Failed local sends.
       std::uint64_t expired = 0;  ///< Admitted packets that became too old.
+      std::uint64_t missing = 0;  ///< Cache misses or overwritten sequences.
+      std::uint64_t redundant = 0;  ///< Pending, repeated or superseded requests.
+      std::uint64_t late = 0;  ///< Arrivals unlikely to beat the configured deadline.
+      std::uint64_t limited = 0;  ///< Insufficient repair credit.
+      std::uint64_t full = 0;  ///< Pending queue full.
+      std::uint64_t escalated = 0;  ///< Rate-limited recovery keyframes requested.
+      unsigned share = 0;  ///< Current refill percentage.
+      unsigned burst = 0;  ///< Maximum accumulated datagram credits.
     };
+
+    /** @brief Update the session RTT without blocking the control worker. */
+    void rtt(unsigned ms) {
+      if (ms && ms <= 1000) {
+        round_trip.store(ms, std::memory_order_relaxed);
+      }
+    }
+
+    /** @brief Derive credits from actual frame cadence, negotiated rate, datagram size and congestion. */
+    void configure(live::repair_policy_t policy, double fps, int kbps, size_t bytes, double load, double busy, std::uint32_t frame, clock::time_point encoded, bool idr) {
+      std::lock_guard lock {mutex};
+      current = frame;
+      origin = encoded;
+      if (settings.share != policy.share || settings.deadline != policy.deadline || settings.streak != policy.streak) {
+        streak = 0;
+        invalid.reset();
+      }
+      settings = policy;
+      if (!settings.share) {
+        counters.share = counters.burst = 0;
+        return;
+      }
+      using namespace std::chrono_literals;
+      const auto ms = round_trip.load(std::memory_order_relaxed);
+      interval = std::chrono::milliseconds(static_cast<int>(std::clamp(1000.0 / std::max(1.0, fps), 1.0, 1000.0)));
+      age = std::chrono::milliseconds(settings.deadline - std::min(ms / 2, settings.deadline - 1));
+      retry = std::chrono::milliseconds(std::clamp(ms / 2, 4u, 16u));
+      const double pressure = std::clamp(busy + std::max(0.0, load - 0.85) * 2, 0.0, 1.0);
+      counters.share = static_cast<unsigned>(settings.share * (1 - 0.7 * pressure));
+      const double packets = std::max(kbps, 1) * 125.0 / std::max<size_t>(bytes, 1);
+      counters.burst = static_cast<unsigned>(std::clamp(packets * std::min<double>(age.count(), interval.count() + ms * 0.5) / 1000, 8.0, 192.0));
+      credit = std::min(credit, counters.burst * 100);
+      if (idr) {
+        invalid = frame - 1;
+        streak = 0;
+        cooldown = encoded + std::max(500ms, interval * 8);
+      }
+    }
+
+    /** @brief Retire abandoned frames. Escalate repeated advancing invalidations once per cooldown. */
+    bool invalidate(std::uint32_t frame, clock::time_point now) {
+      using namespace std::chrono_literals;
+      std::lock_guard lock {mutex};
+      if (!settings.share || newer(frame, current) || (invalid && !newer(frame, *invalid))) {
+        return false;
+      }
+      const auto distance = invalid ? frame - *invalid : 0;
+      invalid = frame;
+      const auto horizon = std::max(interval * 3, retry * 4);
+      streak = distance && distance <= 2 && now - last_loss <= horizon ? streak + 1 : 1;
+      last_loss = now;
+      if (streak < settings.streak || now < cooldown) {
+        return false;
+      }
+      streak = 0;
+      cooldown = now + std::max(500ms, interval * 8);
+      ++counters.escalated;
+      return true;
+    }
 
     /** @brief Check the fast path without taking a lock on legacy streams. */
     bool enabled() const {
@@ -55,10 +126,17 @@ namespace stream {
       slot.seq = seq;
       slot.time = now;
       slot.attempts = 0;
+      slot.queued = 0;
+      slot.frame = current;
+      slot.origin = settings.share ? std::min(origin, now) : now;
       slot.bytes.assign(prefix);
       slot.bytes.append(data);
       // One repair per three original packets, allowing a short burst across frame boundaries.
-      tokens = std::min(3u * 128, tokens + 1);
+      if (settings.share) {
+        credit = std::min(counters.burst * 100, credit + counters.share);
+      } else {
+        tokens = std::min(3u * 128, tokens + 1);
+      }
     }
 
     /** @brief Admit a client request for a 64-packet sequence range or a zero-mask opt-in. */
@@ -79,17 +157,40 @@ namespace stream {
       }
       counters.requested += std::popcount(mask);
       const auto before = pending.size();
-      while (mask && tokens >= 3 && pending.size() < 128) {
+      while (mask) {
         const auto seq = static_cast<std::uint16_t>(base + std::countr_zero(mask));
         mask &= mask - 1;
         auto &slot = slots[seq % capacity];
-        if (slot.bytes.empty() || slot.seq != seq || now < slot.time || now - slot.time > lifetime || slot.attempts >= 2 || (slot.attempts && now - slot.last < std::chrono::milliseconds(4))) {
+        if (slot.bytes.empty() || slot.seq != seq || now < slot.time) {
+          ++counters.missing;
+          continue;
+        }
+        if (now - slot.time > lifetime || (settings.share && now - slot.origin >= age)) {
+          ++counters.late;
+          continue;
+        }
+        if (slot.attempts >= 2 || (slot.attempts && now - slot.last < (settings.share ? retry : std::chrono::milliseconds(4))) || (settings.share && (slot.queued || abandoned(slot.frame)))) {
+          ++counters.redundant;
+          continue;
+        }
+        if (pending.size() >= (settings.share ? counters.burst : 128u)) {
+          ++counters.full;
+          continue;
+        }
+        if (settings.share ? credit < 100 : tokens < 3) {
+          ++counters.limited;
           continue;
         }
         ++slot.attempts;
+        ++slot.queued;
         slot.last = now;
-        tokens -= 3;
-        pending.push_back({seq, slot.time});
+        if (settings.share) {
+          credit -= 100;
+        } else {
+          tokens -= 3;
+        }
+        ++counts[slot.frame];
+        pending.push_back({seq, slot.frame, slot.origin, slot.time});
         ++counters.queued;
       }
       if (pending.size() != before) {
@@ -109,12 +210,40 @@ namespace stream {
         if (stop.stop_requested()) {
           break;
         }
-        const auto item = pending.front();
-        pending.pop_front();
-        const auto &slot = slots[item.seq % capacity];
-        if (slot.seq != item.seq || slot.time != item.time || clock::now() - item.time > lifetime) {
+        auto selected = pending.begin();
+        if (settings.share && counts.size() > 1) {
+          // The bitmap is partial. Rank only outstanding requests, never infer exact client loss.
+          const auto urgent = clock::now() + std::chrono::milliseconds(2);
+          const auto score = [&](const key_t &item) {
+            const auto deadline = item.origin + age;
+            if (deadline <= urgent) {
+              return deadline;
+            }
+            const auto n = std::min(4u, counts.at(item.frame) - 1);
+            return deadline + std::chrono::microseconds(settings.preference * 250 * n);
+          };
+          selected = std::min_element(pending.begin(), pending.end(), [&](const auto &a, const auto &b) {
+            return score(a) < score(b);
+          });
+        }
+        const auto item = *selected;
+        pending.erase(selected);
+        if (!--counts.at(item.frame)) {
+          counts.erase(item.frame);
+        }
+        auto &slot = slots[item.seq % capacity];
+        if (slot.seq != item.seq || slot.time != item.time) {
           ++counters.expired;
           continue;
+        }
+        --slot.queued;
+        const auto now = clock::now();
+        if (now - item.time > lifetime || (settings.share && (now - item.origin >= age || abandoned(item.frame)))) {
+          ++counters.expired;
+          continue;
+        }
+        if (settings.share) {
+          slot.last = now;
         }
         const auto packet = slot.bytes;
         lock.unlock();
@@ -131,15 +260,28 @@ namespace stream {
     }
 
   private:
+    /** @brief Compare serial numbers across 32-bit wrap. */
+    static bool newer(std::uint32_t a, std::uint32_t b) {
+      return a != b && a - b < 0x80000000u;
+    }
+
+    /** @brief The receiver has already invalidated this frame or a later one. */
+    bool abandoned(std::uint32_t frame) const {
+      return invalid && !newer(frame, *invalid);
+    }
+
     /** @brief Sequence and original send time identify one slot generation. */
     struct key_t {
       std::uint16_t seq {};  ///< RTP sequence, modulo 65536.
+      std::uint32_t frame {};  ///< Encoded frame identifier.
+      clock::time_point origin {};  ///< Encoded frame availability.
       clock::time_point time {};  ///< Monotonic first transmission time.
     };
 
     /** @brief One reusable packet buffer and its retry history. */
     struct slot_t: key_t {
       std::string bytes;  ///< Complete original wire data.
+      unsigned queued = 0;  ///< Outstanding work for this generation.
       unsigned attempts = 0;  ///< Admitted requests for this packet.
       clock::time_point last {};  ///< Last admission for duplicate suppression.
     };
@@ -150,6 +292,15 @@ namespace stream {
     std::vector<slot_t> slots;  ///< Lazily allocated sequence ring.
     std::deque<key_t> pending;  ///< Bounded work queue with no payload copies.
     unsigned tokens = 192;  ///< Initial burst of 64 resends in thirds of a packet.
+    live::repair_policy_t settings;  ///< Active live repair limits.
+    std::map<std::uint32_t, unsigned> counts;  ///< Outstanding requests per frame, bounded by the queue.
+    std::atomic<unsigned> round_trip {12};  ///< Initial estimate until the first control ACK.
+    unsigned credit = 6400;  ///< Hundredths of an adaptive resend.
+    std::uint32_t current = 0;  ///< Most recently configured frame.
+    std::optional<std::uint32_t> invalid;  ///< Latest abandoned frame.
+    unsigned streak = 0;  ///< Consecutive newly abandoned frames.
+    clock::time_point origin {}, last_loss {}, cooldown {};  ///< Session timestamps for scheduling and recovery.
+    std::chrono::milliseconds interval {16}, age {39}, retry {6};  ///< Derived cadence and bounds.
     stats_t counters;  ///< Statistics for this connection only.
   };
 }  // namespace stream

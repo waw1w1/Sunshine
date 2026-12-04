@@ -145,7 +145,7 @@ A zero base and zero mask opt in without requesting packets. For example,
 The host retains up to 4096 original datagrams per opted-in connection (2048
 bytes per datagram, valid for 100 ms). Repairs are sent unchanged to the same
 video endpoint by a separate worker. At most two retries are admitted per
-packet, at least 4 ms apart. The queue holds 128 requests. A burst allowance
+packet, at least 4 ms apart. Without `repair_auto`, the queue holds 128 requests. A burst allowance
 starts at 64 packets and earns one retry per three original packets up to 128.
 The local log's Video repair totals are cumulative per client. Only client
 telemetry can establish actual delivered frames. A group that never arrives
@@ -168,6 +168,35 @@ or the larger automatic estimate, capped at 6 ms. This can increase traffic
 by roughly a third compared with 20% parity at the same video bitrate, before
 rounding, retransmissions and headers. It cannot guarantee delivery during
 an outage. Roll back if queueing, stalls or phone loss increase.
+
+## Automatic recovery
+
+Publish `./tools/stream-live.ps1 -Mode Recovery` to load `tools/recovery.live`.
+The optional line `repair_auto 52 45 12 4` applies to clients that already
+advertise repair by sending 0x5511. Its four integer arguments are:
+
+* Maximum refill per 100 original packets (10–75). Load and queue pressure
+  reduce this rate. The 8–192 packet burst cap follows negotiated bitrate,
+  packet size, frame cadence and control RTT.
+* Arrival target in milliseconds (15–45). A resend must leave before the
+  encoded frame age reaches this target less half the latest control RTT.
+  This is an estimate. It excludes capture, encoding, decode and display.
+* Maximum preference in milliseconds (0–12) for frames with fewer pending
+  requests. Within two milliseconds of expiry earliest deadline wins.
+  Pending requests are only an estimate of missing packets. Repeated requests
+  for queued packets are suppressed and retries are spaced by 4–16 ms.
+* Minimum streak of advancing, closely spaced reference invalidations (2–30)
+  before requesting an IDR. Normal reference recovery continues immediately.
+  An IDR prevents another escalation for at least 500 ms or eight frame periods,
+  whichever is longer. It can temporarily increase traffic.
+
+Removing the directive restores the original scheduler at the next frame.
+Use `-Mode Rollback` for the previous bundle. Before reverting the executable
+to a build without this directive, load a compatible bundle first.
+The log splits rejection counts into missing, redundant, late, limited and
+full. Expired counts refer to previously queued packets. Escalated counts
+requests for an IDR, not confirmed displayed frames. Share and burst are
+instantaneous limits, not cumulative counters.
 
 ## Responsive profile and repair observations
 

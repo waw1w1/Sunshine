@@ -125,6 +125,14 @@ namespace stream::live {
     }
   };
 
+  /** @brief Hot limits for automatic repair. Omission retains the original scheduler. */
+  struct repair_policy_t {
+    unsigned share = 0;  ///< Maximum resends per hundred original datagrams; zero disables adaptation.
+    unsigned deadline = 45;  ///< Target from encoded frame to arrival, in milliseconds.
+    unsigned preference = 4;  ///< Maximum milliseconds of preference for smaller repairs.
+    unsigned streak = 3;  ///< Minimum successive failed recovery reports before an IDR.
+  };
+
   /** @brief Immutable set of programs shared by frames and retained diagnostic windows. */
   struct modules_t {
     static constexpr std::array<std::string_view, 5> signals {"deficit", "repair", "delay", "backlog", "base"};  ///< Smoothed feedback, excess RTT in ms, queue pressure and configured FEC.
@@ -140,6 +148,7 @@ namespace stream::live {
     std::optional<expression_t> budget;  ///< Additional spread in microseconds, absent for original transport.
     std::optional<expression_t> batch;  ///< Optional batch size override.
     std::vector<std::pair<std::string, expression_t>> metrics;  ///< Additional diagnostic formulas.
+    repair_policy_t recovery;  ///< Per-session scheduler settings sampled at frame boundaries.
     bool log = true;  ///< Emit completed windows to the local log.
 
     /** @brief Accept only short labels safe to include in diagnostics. */
@@ -180,6 +189,11 @@ namespace stream::live {
           out->fec_extra.emplace(line, controls);
         } else if (key == "key_bonus" && !out->key_bonus) {
           out->key_bonus.emplace(line, controls);
+        } else if (key == "repair_auto" && !out->recovery.share) {
+          auto &r = out->recovery;
+          if (!(line >> r.share >> r.deadline >> r.preference >> r.streak) || r.share < 10 || r.share > 75 || r.deadline < 15 || r.deadline > 45 || r.preference > 12 || r.streak < 2 || r.streak > 30) {
+            throw std::invalid_argument("invalid repair limits");
+          }
         } else if (key == "log" && !logging && line >> name && (name == "on" || name == "off")) {
           out->log = name == "on";
           logging = true;

@@ -132,4 +132,99 @@ namespace {
       });
     });
   }
+
+  TEST(VideoRepair, ValidatesLiveLimits) {
+    using stream::live::modules_t;
+    const std::string header = "v1 test\noriginal\n";
+    EXPECT_EQ(modules_t::compile(header)->recovery.share, 0u);
+    const auto policy = modules_t::compile(header + "repair_auto 52 45 8 4")->recovery;
+    EXPECT_EQ(policy.share, 52u);
+    EXPECT_EQ(policy.deadline, 45u);
+    EXPECT_EQ(policy.preference, 8u);
+    EXPECT_EQ(policy.streak, 4u);
+    for (const auto *bad : {"0 45 8 4", "76 45 8 4", "50 46 8 4", "50 14 8 4", "50 45 13 4", "50 45 8 1", "50 45 8 31", "50 45", "50 45 8 4\nrepair_auto 50 45 8 4"}) {
+      EXPECT_THROW(modules_t::compile(header + "repair_auto " + bad), std::invalid_argument);
+    }
+  }
+
+  TEST(VideoRepair, AdjustsCreditAndRejectsLateOrDuplicatePackets) {
+    repair_t cache;
+    const auto now = repair_t::clock::now();
+    cache.request(bitmap(0, 0), now);
+    cache.rtt(20);
+    cache.rtt(0);
+    cache.configure({52, 45, 8, 4}, 60, 3000, 1200, 0.2, 0, 1, now, false);
+    EXPECT_EQ(cache.stats().burst, 8u);
+    EXPECT_EQ(cache.stats().share, 52u);
+    for (int i = 0; i < 10; ++i) {
+      cache.remember(i, {}, "x", now);
+    }
+    cache.request(bitmap(0, 511), now);
+    EXPECT_EQ(cache.stats().queued, 8u);
+    EXPECT_EQ(cache.stats().full, 1u);
+    cache.request(bitmap(0, 1), now + 11ms);
+    EXPECT_EQ(cache.stats().redundant, 1u);
+    cache.request(bitmap(9, 1), now + 35ms);
+    EXPECT_EQ(cache.stats().late, 1u);
+    cache.configure({52, 45, 8, 4}, 144, 100000, 1024, 1.5, 1, 2, now, false);
+    EXPECT_LT(cache.stats().share, 20u);
+    EXPECT_GT(cache.stats().burst, 8u);
+    cache.request(bitmap(9, 3), now);
+    EXPECT_EQ(cache.stats().limited, 1u);
+    EXPECT_EQ(cache.stats().missing, 1u);
+    cache.configure({}, 60, 3000, 1200, 1, 0, 3, now, false);
+    cache.request(bitmap(9, 1), now + 50ms);
+    EXPECT_EQ(cache.stats().queued, 9u);
+  }
+
+  TEST(VideoRepair, PrioritizesSmallerRepairsAndRetiresInvalidFrames) {
+    repair_t cache;
+    const auto now = repair_t::clock::now();
+    cache.request(bitmap(0, 0), now);
+    for (unsigned frame = 1; frame <= 3; ++frame) {
+      cache.configure({50, 45, 8, 4}, 120, 45000, 1024, 0.8, 0, frame, now, false);
+      for (unsigned i = 0; i < (frame == 2 ? 3u : 1u); ++i) {
+        cache.remember(frame * 10 + i, {}, std::to_string(frame), now);
+      }
+      cache.request(bitmap(frame * 10, frame == 2 ? 7 : 1), now);
+    }
+    EXPECT_FALSE(cache.invalidate(1, now));
+    std::vector<std::string> sent;
+    std::jthread worker([&](std::stop_token token) {
+      cache.run(token, [&](const auto &packet) {
+        sent.push_back(packet);
+        return true;
+      });
+    });
+    for (int i = 0; i < 100 && cache.stats().sent < 4; ++i) {
+      std::this_thread::sleep_for(1ms);
+    }
+    worker.request_stop();
+    worker.join();
+    EXPECT_EQ(sent, (std::vector<std::string> {"3", "2", "2", "2"}));
+    EXPECT_EQ(cache.stats().expired, 1u);
+  }
+
+  TEST(VideoRepair, RecoveryHonorsFrameWrapAndCooldown) {
+    repair_t cache;
+    const auto now = repair_t::clock::now();
+    EXPECT_FALSE(cache.invalidate(1, now));
+    cache.configure({52, 45, 8, 3}, 120, 45000, 1024, 1, 0, 10, now, false);
+    EXPECT_FALSE(cache.invalidate(11, now));
+    EXPECT_FALSE(cache.invalidate(UINT32_MAX - 1, now));
+    EXPECT_FALSE(cache.invalidate(UINT32_MAX, now + 8ms));
+    EXPECT_FALSE(cache.invalidate(UINT32_MAX, now + 9ms));
+    EXPECT_TRUE(cache.invalidate(0, now + 16ms));
+    for (unsigned i = 1; i <= 3; ++i) {
+      EXPECT_FALSE(cache.invalidate(i, now + 16ms + 8ms * i));
+    }
+    EXPECT_FALSE(cache.invalidate(4, now + 600ms));
+    EXPECT_FALSE(cache.invalidate(5, now + 608ms));
+    EXPECT_TRUE(cache.invalidate(6, now + 616ms));
+    EXPECT_EQ(cache.stats().escalated, 2u);
+    cache.configure({52, 45, 8, 3}, 120, 45000, 1024, 1, 0, 11, now + 1200ms, true);
+    for (unsigned i = 7; i <= 9; ++i) {
+      EXPECT_FALSE(cache.invalidate(i, now + 1200ms + 8ms * i));
+    }
+  }
 }  // namespace

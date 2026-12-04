@@ -1283,7 +1283,10 @@ namespace stream {
       session->adaptation.phone(boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()) + 48));
       if (session->repair.enabled()) {
         const auto stats = session->repair.stats();
-        BOOST_LOG(info) << "Video repair totals requested=" << stats.requested << " queued=" << stats.queued << " sent=" << stats.sent << " failed=" << stats.failed << " expired=" << stats.expired;
+        BOOST_LOG(info) << "Video repair totals requested=" << stats.requested << " queued=" << stats.queued << " sent=" << stats.sent << " failed=" << stats.failed << " expired=" << stats.expired
+                        << " missing=" << stats.missing << " redundant=" << stats.redundant << " late=" << stats.late
+                        << " limited=" << stats.limited << " full=" << stats.full << " escalated=" << stats.escalated
+                        << " share=" << stats.share << " burst=" << stats.burst;
       }
     });
 
@@ -1334,9 +1337,12 @@ namespace stream {
     });
 
     server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES], [&](session_t *session, const std::string_view &payload) {
-      auto frames = (std::int64_t *) payload.data();
-      auto firstFrame = frames[0];
-      auto lastFrame = frames[1];
+      if (payload.size() < 2 * sizeof(std::int64_t)) {
+        return;
+      }
+      std::int64_t firstFrame, lastFrame;
+      std::memcpy(&firstFrame, payload.data(), sizeof(firstFrame));
+      std::memcpy(&lastFrame, payload.data() + sizeof(firstFrame), sizeof(lastFrame));
 
       BOOST_LOG(debug)
         << "type [IDX_INVALIDATE_REF_FRAMES]"sv << std::endl
@@ -1345,6 +1351,9 @@ namespace stream {
 
       if (session->diagnostics) {
         session->diagnostics->record_ref_invalidation();
+      }
+      if (session->repair.enabled() && firstFrame >= 0 && lastFrame >= firstFrame && session->repair.invalidate(static_cast<std::uint32_t>(lastFrame), video_repair_t::clock::now())) {
+        session->video.idr_events->raise(true);
       }
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
     });
@@ -1500,6 +1509,7 @@ namespace stream {
             if (ack_time != 0 && ack_time != session->control.last_rtt_ack) {
               session->control.last_rtt_ack = ack_time;
               session->adaptation.rtt(session->control.peer->roundTripTime);
+              session->repair.rtt(session->control.peer->roundTripTime);
               if (session->diagnostics) {
                 session->diagnostics->record_control_rtt(session->control.peer->roundTripTime);
               }
@@ -1890,6 +1900,9 @@ namespace stream {
 
         const auto &monitor = session->config.monitor;
         const auto fps = monitor.framerateX100 > 0 ? monitor.framerateX100 / 100.0 : monitor.framerate;
+        if (session->repair.enabled()) {
+          session->repair.configure(pacing.modules->recovery, fps, monitor.bitrate, blocksize, pacing.protection.load, pacing.protection.busy, frame_index, packet->encoded_at.value_or(dequeued), packet->is_idr());
+        }
         auto automatic = session->pacing.window(dequeued, fps, packet->data_size(), monitor.bitrate);
         pacing.level = pacing.modules->budget ? session->pacing.strength() : 0;
         if (pacing.modules->smooth) {
