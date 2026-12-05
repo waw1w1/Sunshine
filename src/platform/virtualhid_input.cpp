@@ -539,6 +539,15 @@ namespace platf::virtualhid {
 
   void input_context_t::refresh_keyboard() {
     keyboard.reset();
+#ifdef _WIN32
+    vhf.reset();
+    if (runtime && runtime->backend_kind() != lvh::BackendKind::fake && config::input.keyboard) {
+      vhf = open_vhf_keyboard();
+      if (vhf) {
+        BOOST_LOG(info) << "VHF keyboard active (Vibeshine)"sv;
+      }
+    }
+#endif
     if (!runtime || !runtime->capabilities().supports_keyboard) {
       return;
     }
@@ -957,6 +966,18 @@ namespace platf::virtualhid {
   }
 
   void keyboard_update(input_context_t &context, std::uint16_t modcode, bool release, std::uint8_t flags, bool extended) {
+#ifdef _WIN32
+    if (context.vhf && (flags & SS_KBE_FLAG_NON_NORMALIZED) == 0) {
+      if (const auto usage = keyboard_usage(modcode, extended)) {
+        if (!context.vhf->submit(usage, !release)) {
+          context.vhf.reset();
+          BOOST_LOG(warning) << "VHF keyboard disconnected, using the original backend for subsequent events"sv;
+        }
+        // Failure after submission is ambiguous. Never replay the same edge.
+        return;
+      }
+    }
+#endif
     if (context.keyboard) {
       log_failure("submit libvirtualhid keyboard input"sv, context.keyboard->submit(keyboard_event(modcode, release, flags, extended)));
     }

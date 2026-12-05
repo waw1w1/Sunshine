@@ -18,6 +18,7 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 // lib includes
 #include <lizardbyte/common/env.h>
@@ -1208,3 +1209,74 @@ TEST_F(VirtualHidDeviceTest, PlatformWrappersForwardToVirtualHidContext) {
   platf::pen_update(platform_client.get(), viewport, {LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN, 0, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN, 0.25F, 0.5F, 0.5F, 0.0F, 0.0F});
   EXPECT_EQ(platform_client_context.pen->last_submitted_tool().tool, lvh::PenToolType::pen);
 }
+#ifdef _WIN32
+/**
+ * @brief Check normalized VK ranges, extended keys and unsupported usages.
+ */
+TEST_F(VirtualHidDeviceTest, MapsVhfKeyboardUsages) {
+  using platf::virtualhid::keyboard_usage;
+  EXPECT_EQ(keyboard_usage('A', false), 4);
+  EXPECT_EQ(keyboard_usage('Z', false), 29);
+  EXPECT_EQ(keyboard_usage('0', false), 0x27);
+  EXPECT_EQ(keyboard_usage('9', false), 0x26);
+  EXPECT_EQ(keyboard_usage(0x70, false), 0x3a);
+  EXPECT_EQ(keyboard_usage(0x7b, false), 0x45);
+  EXPECT_EQ(keyboard_usage(0x7c, false), 0x68);
+  EXPECT_EQ(keyboard_usage(0x87, false), 0x73);
+  EXPECT_EQ(keyboard_usage(0x61, false), 0x59);
+  EXPECT_EQ(keyboard_usage(0x69, false), 0x61);
+  EXPECT_EQ(keyboard_usage(0x0d, false), 0x28);
+  EXPECT_EQ(keyboard_usage(0x0d, true), 0x58);
+  EXPECT_EQ(keyboard_usage(0x11, false), 0xe0);
+  EXPECT_EQ(keyboard_usage(0x11, true), 0xe4);
+  EXPECT_EQ(keyboard_usage(0x12, false), 0xe2);
+  EXPECT_EQ(keyboard_usage(0x12, true), 0xe6);
+  EXPECT_EQ(keyboard_usage(0xa1, false), 0xe5);
+  EXPECT_EQ(keyboard_usage(0x25, true), 0x50);
+  EXPECT_EQ(keyboard_usage(0xff, false), 0);
+  EXPECT_EQ(keyboard_usage(0x141, false), 0);
+}
+
+/**
+ * @brief Route normalized keys once, preserve text and fall back only after failed submission.
+ */
+TEST_F(VirtualHidDeviceTest, RoutesVhfKeysWithoutReplayingUncertainEdges) {
+  struct recorder final: platf::virtualhid::vhf_keyboard {
+    std::vector<std::pair<uint16_t, bool>> events;  ///< Submitted USB usages and states.
+    bool accept = true;  ///< Simulated transport result.
+
+    /** @brief Record one request, including a possibly accepted failure. */
+    bool submit(uint16_t usage, bool pressed) override {
+      events.emplace_back(usage, pressed);
+      return accept;
+    }
+  };
+
+  ASSERT_FALSE(context()->vhf);
+  auto device = std::make_shared<recorder>();
+  context()->vhf = device;
+  const auto count = context()->keyboard->submit_count();
+  using platf::virtualhid::keyboard_update;
+  keyboard_update(*context(), 'A', false, 0);
+  keyboard_update(*context(), 'A', true, 0);
+  ASSERT_EQ(device->events.size(), 2);
+  EXPECT_EQ(device->events[0], std::make_pair(uint16_t {4}, true));
+  EXPECT_EQ(device->events[1], std::make_pair(uint16_t {4}, false));
+  EXPECT_EQ(context()->keyboard->submit_count(), count);
+  keyboard_update(*context(), 0xff, false, 0);
+  keyboard_update(*context(), 'B', false, SS_KBE_FLAG_NON_NORMALIZED);
+  EXPECT_EQ(context()->keyboard->submit_count(), count + 2);
+  platf::virtualhid::unicode(*context(), "abc", 3);
+  EXPECT_EQ(context()->keyboard->submit_count(), count + 3);
+  EXPECT_EQ(device->events.size(), 2);
+  device->accept = false;
+  keyboard_update(*context(), 'C', false, 0);
+  EXPECT_FALSE(context()->vhf);
+  EXPECT_EQ(context()->keyboard->submit_count(), count + 3);
+  keyboard_update(*context(), 'D', false, 0);
+  EXPECT_EQ(context()->keyboard->submit_count(), count + 4);
+  context()->vhf = device;
+  context()->refresh_keyboard();
+  EXPECT_FALSE(context()->vhf);
+}
+#endif

@@ -11,6 +11,9 @@
 // lib includes
 #include <libvirtualgamepad/client.h>
 
+// local includes
+#include "../../src/platform/windows/vhf_keyboard.h"
+
 namespace {
   /** @brief Track ordered F24 edges from the selected keyboard only. */
   struct observer {
@@ -58,7 +61,7 @@ namespace {
   }
 
   /** @brief Send a single key pair after detecting exactly one new keyboard. */
-  bool verify(lvg::client &client, const std::set<HANDLE> &before, observer &state) {
+  bool verify(auto submit, const std::set<HANDLE> &before, observer &state) {
     for (int n = 0; n < 100 && !state.device; ++n) {
       Sleep(50);
       std::set<HANDLE> now;
@@ -78,15 +81,8 @@ namespace {
       std::puts("No new Raw Input keyboard");
       return false;
     }
-    auto request = lvg::km::request<lvg::km::keyboard_request>();
-    request.usage = 0x73;  // USB HID Keyboard F24.
-    for (bool down : {true, false}) {
-      request.pressed = down;
-      const auto status = client.submit_keyboard_mouse(request);
-      if (status) {
-        std::printf("submit: %lu\n", status);
-        return false;
-      }
+    if (!submit(true) || !submit(false)) {
+      return false;
     }
     const auto end = GetTickCount64() + 3000;
     while (state.edges < 2 && GetTickCount64() < end) {
@@ -101,7 +97,7 @@ namespace {
   }
 }  // namespace
 
-/** @brief Query by default. Only --verify creates a device and submits input. */
+/** @brief Query by default. Only an explicit verification mode creates a device and submits input. */
 int main(int argc, char **argv) {
   const std::string_view mode = argc == 2 ? argv[1] : "";
   observer state;
@@ -122,8 +118,8 @@ int main(int argc, char **argv) {
     state.receive(&state, VK_F24, true);
     return state.edges == 2 ? 0 : 1;
   }
-  if (argc != 1 && (argc != 2 || mode != "--verify")) {
-    std::puts("Usage: hid_keyboard_probe [--verify|--self-test]");
+  if (argc != 1 && (argc != 2 || (mode != "--verify" && mode != "--verify-sunshine"))) {
+    std::puts("Usage: hid_keyboard_probe [--verify|--verify-sunshine|--self-test]");
     return 2;
   }
   lvg::client client;
@@ -158,12 +154,41 @@ int main(int argc, char **argv) {
   if (!RegisterRawInputDevices(&keyboard, 1, sizeof(keyboard)) || !keyboards(before)) {
     return 5;
   }
+  if (mode == "--verify-sunshine") {
+    client.close();
+    auto device = platf::virtualhid::open_vhf_keyboard();
+    if (!device) {
+      return 6;
+    }
+    const bool observed = verify([&](bool down) {
+      return device->submit(platf::virtualhid::keyboard_usage(VK_F24, false), down);
+    },
+                                 before,
+                                 state);
+    device.reset();
+    DestroyWindow(window);
+    for (int n = 0; observed && n < 100; ++n) {
+      std::set<HANDLE> remaining;
+      if (keyboards(remaining) && !remaining.contains(state.device)) {
+        return 0;
+      }
+      Sleep(20);
+    }
+    return 7;
+  }
   status = client.open_keyboard_mouse();
   if (status) {
     std::printf("open: %lu\n", status);
     return 6;
   }
-  const bool ok = verify(client, before, state);
+  const bool ok = verify([&](bool down) {
+    auto request = lvg::km::request<lvg::km::keyboard_request>();
+    request.usage = 0x73;  // USB HID Keyboard F24.
+    request.pressed = down;
+    return client.submit_keyboard_mouse(request) == ERROR_SUCCESS;
+  },
+                         before,
+                         state);
   for (int n = 0; n < 100; ++n) {
     status = client.close_keyboard_mouse();
     if (status != ERROR_BUSY) {
