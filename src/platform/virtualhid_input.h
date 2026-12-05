@@ -67,7 +67,7 @@ namespace platf::virtualhid {
 
     std::unique_ptr<lvh::Runtime> runtime;  ///< libvirtualhid runtime.
 #ifdef _WIN32
-    std::shared_ptr<vhf_keyboard> vhf;  ///< Optional Windows VHF keyboard, owned by the input context.
+    std::shared_ptr<vhf_input> vhf;  ///< Shared Windows VHF keyboard and mouse, owned by the input context.
 #endif
     std::unique_ptr<lvh::Keyboard> keyboard;  ///< Shared virtual keyboard.
     std::unique_ptr<lvh::Mouse> mouse;  ///< Shared virtual mouse.

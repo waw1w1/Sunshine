@@ -1,9 +1,11 @@
 /**
  * @file src/platform/windows/vhf_keyboard.cpp
- * @brief Submit normalized Moonlight key transitions to the Vibeshine VHF driver.
+ * @brief Submit Moonlight keyboard and mouse reports to the Vibeshine VHF driver.
  */
 // standard includes
+#include <algorithm>
 #include <array>
+#include <cmath>
 
 // lib includes
 #include <libvirtualgamepad/client.h>
@@ -14,12 +16,13 @@
 namespace platf::virtualhid {
   namespace {
     /** @brief Own one VHF child until input refresh or shutdown. */
-    struct keyboard_device final: vhf_keyboard {
+    struct input_device final: vhf_input {
       lvg::client client;  ///< Private driver connection.
+      std::uint32_t generation = 0;  ///< Verified primary-display binding.
       bool opened = false;  ///< Only close a successfully acquired child.
 
       /** @brief Drain neutral reports before releasing the handle. */
-      ~keyboard_device() override {
+      ~input_device() override {
         if (!opened) {
           return;
         }
@@ -41,6 +44,42 @@ namespace platf::virtualhid {
         auto request = lvg::km::request<lvg::km::keyboard_request>();
         request.usage = usage;
         request.pressed = pressed;
+        return send(request);
+      }
+
+      bool relative(std::int16_t x, std::int16_t y, std::int8_t wheel, std::int8_t pan) override {
+        auto request = lvg::km::request<lvg::km::relative_request>();
+        request.x = x;
+        request.y = y;
+        request.wheel = wheel;
+        request.pan = pan;
+        return send(request);
+      }
+
+      bool button(std::uint8_t id, bool pressed) override {
+        auto request = lvg::km::request<lvg::km::button_request>();
+        request.button = id;
+        request.pressed = pressed;
+        return send(request);
+      }
+
+      std::pair<int, int> primary_size() const override {
+        if (!generation) {
+          return {};
+        }
+        return {GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+      }
+
+      bool absolute(std::uint16_t x, std::uint16_t y) override {
+        auto request = lvg::km::request<lvg::km::absolute_request>();
+        request.x = x;
+        request.y = y;
+        request.target_generation = generation;
+        return send(request);
+      }
+
+      /** @brief Only ERROR_BUSY guarantees that no input has been accepted. */
+      bool send(const auto &request) {
         for (int attempt = 0; attempt < 5; ++attempt) {
           const auto result = client.submit_keyboard_mouse(request);
           if (result != ERROR_BUSY) {
@@ -53,14 +92,55 @@ namespace platf::virtualhid {
     };
   }  // namespace
 
-  std::shared_ptr<vhf_keyboard> open_vhf_keyboard() {
-    auto device = std::make_shared<keyboard_device>();
+  std::shared_ptr<vhf_input> open_vhf_input() {
+    auto device = std::make_shared<input_device>();
     lvg::km::query_response info {};
     if (device->client.connect() || device->client.query_keyboard_mouse(&info) || !(info.capabilities & lvg::km::keyboard) || device->client.open_keyboard_mouse()) {
       return {};
     }
+    if (info.capabilities & lvg::km::primary_absolute_mouse) {
+      device->generation = info.absolute_target_generation;
+    }
     device->opened = true;
     return device;
+  }
+
+  bool vhf_input::move(int x, int y) {
+    while (x || y) {
+      const auto dx = static_cast<std::int16_t>(std::clamp(x, -32768, 32767));
+      const auto dy = static_cast<std::int16_t>(std::clamp(y, -32768, 32767));
+      if (!relative(dx, dy, 0, 0)) {
+        return false;
+      }
+      x -= dx;
+      y -= dy;
+    }
+    return true;
+  }
+
+  bool vhf_input::scroll(int distance, bool horizontal) {
+    auto &remainder = horizontal ? horizontal_remainder : vertical_remainder;
+    const auto total = static_cast<std::int64_t>(distance) + remainder;
+    remainder = static_cast<int>(total % WHEEL_DELTA);
+    auto ticks = total / WHEEL_DELTA;
+    while (ticks) {
+      const auto step = static_cast<std::int8_t>(std::clamp<std::int64_t>(ticks, -127, 127));
+      if (!relative(0, 0, horizontal ? 0 : step, horizontal ? step : 0)) {
+        return false;
+      }
+      ticks -= step;
+    }
+    return true;
+  }
+
+  std::optional<bool> vhf_input::position(float x, float y, int width, int height) {
+    if (width < 2 || height < 2 || primary_size() != std::pair {width, height} || !std::isfinite(x) || !std::isfinite(y)) {
+      return std::nullopt;
+    }
+    const auto scale = [](float value, int size) {
+      return static_cast<std::uint16_t>(std::lround(std::clamp(static_cast<double>(value) / (size - 1), 0.0, 1.0) * 65535));
+    };
+    return absolute(scale(x, width), scale(y, height));
   }
 
   std::uint16_t keyboard_usage(std::uint16_t key, bool extended) {

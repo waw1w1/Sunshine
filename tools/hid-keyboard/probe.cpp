@@ -156,7 +156,7 @@ int main(int argc, char **argv) {
   }
   if (mode == "--verify-sunshine") {
     client.close();
-    auto device = platf::virtualhid::open_vhf_keyboard();
+    auto device = platf::virtualhid::open_vhf_input();
     if (!device) {
       return 6;
     }
